@@ -24,7 +24,7 @@
     "@opentelemetry/semantic-conventions": "^1.40.0",
     "@slack/bolt": "^5.1.0",
     "ai": "^6.0.146",
-    "discord.js": "^14.16.3",
+    "discord.js": "^14.28.1",
     "drizzle-orm": "^0.45.2",
     "exa-js": "2.14.0",
     "hono": "^4.13.2",
