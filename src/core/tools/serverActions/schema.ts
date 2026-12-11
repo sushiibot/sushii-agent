@@ -66,7 +66,7 @@ const SCHEMAS: { [K in OpKind]: Schema<K> } = {
       name: text(1, 100),
       type: channelType,
       parent: entity.optional(),
-      topic: text(0, 4096).optional(),
+      topic: text(0, 1024).optional(),
       slowmodeSeconds: int(0, 21600).optional(),
       nsfw: z.boolean().optional(),
       overwrites: z.array(z.object({ target, flags }).strict()).max(100).optional(),

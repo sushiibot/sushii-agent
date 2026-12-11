@@ -938,7 +938,7 @@ interface CreateSnapshot {
 }
 
 const TOPIC_TYPES: CreatableChannelType[] = ["text", "announcement", "forum"];
-const COMMUNITY_TYPES: CreatableChannelType[] = ["announcement", "stage"];
+const COMMUNITY_TYPES: CreatableChannelType[] = ["announcement", "forum", "stage"];
 
 function intIn(v: number, min: number, max: number): boolean {
   return Number.isInteger(v) && v >= min && v <= max;
@@ -950,8 +950,8 @@ function validateCreate(guild: Guild, op: ChannelCreateOp): string | null {
   if (!Object.hasOwn(CREATE_TYPES, op.type)) return `Unsupported channel type ${op.type}`;
   if (COMMUNITY_TYPES.includes(op.type) && !guild.features.includes("COMMUNITY")) return `${op.type} channels need a Community server`;
   if (op.topic !== undefined && !TOPIC_TYPES.includes(op.type)) return `${op.type} channels have no topic`;
-  const topicMax = op.type === "forum" ? 4096 : 1024;
-  if (op.topic !== undefined && op.topic.length > topicMax) return `Topics are limited to ${topicMax} characters here`;
+  // Create Guild Channel documents 1024 for every type; edit the channel afterwards for a longer forum topic.
+  if (op.topic !== undefined && op.topic.length > 1024) return "Topics are limited to 1024 characters when creating a channel";
   if (op.slowmodeSeconds !== undefined && (op.type === "category" || op.type === "announcement" || !intIn(op.slowmodeSeconds, 0, 21600))) {
     return "slowmodeSeconds must be a whole number 0–21600 and isn't available on categories or announcement channels";
   }

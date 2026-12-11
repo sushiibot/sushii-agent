@@ -537,10 +537,12 @@ describe("buildPositionsBody", () => {
 });
 
 describe("channel.create", () => {
-  test("validation: forum topics up to 4096, no slowmode on announcements, no NSFW categories", async () => {
+  test("validation: forums need Community, create topics cap at 1024, no slowmode on announcements, no NSFW categories", async () => {
     const s = setup([]);
+    expect(await prepareErr(s.pctx, { kind: "channel.create", name: "help", type: "forum" })).toContain("Community");
     s.guild.features.push("COMMUNITY");
-    await prepareOk(s.pctx, { kind: "channel.create", name: "help", type: "forum", topic: "x".repeat(4000) });
+    await prepareOk(s.pctx, { kind: "channel.create", name: "help", type: "forum", topic: "x".repeat(1024) });
+    expect(await prepareErr(s.pctx, { kind: "channel.create", name: "help", type: "forum", topic: "x".repeat(1025) })).toContain("1024");
     expect(await prepareErr(s.pctx, { kind: "channel.create", name: "t", type: "text", topic: "x".repeat(1025) })).toContain("1024");
     expect(await prepareErr(s.pctx, { kind: "channel.create", name: "news", type: "announcement", slowmodeSeconds: 5 })).toContain("announcement");
     expect(await prepareErr(s.pctx, { kind: "channel.create", name: "Cat", type: "category", nsfw: true })).toContain("NSFW");
