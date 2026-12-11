@@ -68,6 +68,15 @@ describe("parseOps", () => {
     });
   }
 
+  test("automod presets: at most 3, no repeats", () => {
+    const base = { kind: "automod.create", name: "p", trigger: "keyword_preset", actions: [{ type: "block_message" }] };
+    expect(parseOps("draft_automod_changes", [{ ...base, presets: ["profanity", "sexual_content", "slurs"] }]).ok).toBe(true);
+    const dup = parseOps("draft_automod_changes", [{ ...base, presets: ["slurs", "slurs"] }]);
+    expect(!dup.ok && dup.errors.join("\n")).toContain("must not repeat a preset");
+    const many = parseOps("draft_automod_changes", [{ ...base, presets: ["slurs", "profanity", "sexual_content", "slurs"] }]);
+    expect(!many.ok && many.errors.join("\n")).toContain("presets");
+  });
+
   test("rejects a kind that belongs to another tool and names that tool", () => {
     const r = parseOps("draft_channel_changes", [GOOD["role.create"].op]);
     expect(r).toEqual({ ok: false, errors: ['ops[0].kind: "role.create" belongs to draft_role_changes, not draft_channel_changes'] });
@@ -260,9 +269,9 @@ describe("draftConflicts", () => {
       { kind: "channel.sync", channel: CHAN },
     ];
     for (const w of writers) expect(conflicts([w], [clone])).toEqual([expect.stringContaining("the clone copies channel 3000's overwrites")]);
-    // Cloning first, or editing non-overwrite settings first, is fine.
+    expect(conflicts([{ kind: "channel.edit", channel: CHAN, name: "x" }], [clone])).toEqual([expect.stringContaining("copies channel 3000's settings")]);
     expect(conflicts([clone], [writers[0]!])).toEqual([]);
-    expect(conflicts([{ kind: "channel.edit", channel: CHAN, name: "x" }], [clone])).toEqual([]);
+    expect(conflicts([clone], [{ kind: "channel.edit", channel: CHAN, name: "x" }])).toEqual([]);
   });
 
   test("ops that can't target a $ref are rejected", () => {

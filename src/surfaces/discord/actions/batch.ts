@@ -1,6 +1,7 @@
 import { ChannelType, type Guild, type GuildBasedChannel, type GuildMember } from "discord.js";
-import { isRef, REF_ENTITY_BY_KIND, REF_PREFIX, type Op } from "../../../core/tools/serverActions/ops.ts";
+import { isRef, REF_ENTITY_BY_KIND, REF_PREFIX, type Op, type RoleEditOp } from "../../../core/tools/serverActions/ops.ts";
 import { HANDLERS, handlerFor } from "./handlers/index.ts";
+import { roleEditLockoutError } from "./handlers/roles.ts";
 import type {
   OpHandler,
   PermissionScope,
@@ -285,10 +286,11 @@ export async function prepareBatch(guild: Guild, ops: Op[], handlers: readonly O
   if (ops.length === 0) return { ok: false, errors: ["no ops given"] };
 
   let me: GuildMember;
+  let roles: Parameters<typeof roleEditLockoutError>[2];
   let channels: ChannelLookup;
   try {
     me = await guild.members.fetchMe({ force: true });
-    await guild.roles.fetch();
+    roles = await guild.roles.fetch();
     channels = await guild.channels.fetch();
   } catch (err) {
     return { ok: false, errors: [`could not load the server's current state: ${oneLine(errorText(err))}`] };
@@ -320,6 +322,17 @@ export async function prepareBatch(guild: Guild, ops: Op[], handlers: readonly O
     }
     const info = infos[i];
     if (info) refs.set(info.name, info);
+  }
+
+  const roleEdits = prepared.filter((p) => p.op.kind === "role.edit");
+  const lockout = roleEditLockoutError(guild, me, roles, roleEdits.map((p) => p.op as RoleEditOp));
+  if (lockout) {
+    const held = new Set<string>([guild.id, ...(me.roles?.cache?.keys() ?? [])]);
+    const culprits = roleEdits.filter((p) => {
+      const op = p.op as RoleEditOp;
+      return held.has(op.role) && op.permissionsRemove?.length;
+    });
+    errors.push(`${culprits.map((p) => `op ${p.index + 1}`).join(", ")} (role.edit): ${lockout}`);
   }
 
   if (errors.length) return { ok: false, errors: capErrors(errors) };

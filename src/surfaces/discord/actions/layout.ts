@@ -100,7 +100,7 @@ function accentFor(status: ApprovalStatus, results: OpResult[] | null): number {
     case "partial":
       return ACCENT.partial;
     case "failed":
-      return results?.some((r) => r.status === "drifted" || r.status === "applied") ? ACCENT.partial : ACCENT.failed;
+      return results?.some((r) => r.status === "drifted" || r.status === "applied" || r.status === "partial") ? ACCENT.partial : ACCENT.failed;
     case "interrupted":
       return ACCENT.failed;
     case "rejected":
@@ -111,7 +111,7 @@ function accentFor(status: ApprovalStatus, results: OpResult[] | null): number {
 
 function footerFor(a: StoredApproval): string {
   const by = a.decidedBy ? `<@${a.decidedBy}>` : "a moderator";
-  const anyApplied = a.results?.some((r) => r.status === "applied") ?? false;
+  const anyApplied = a.results?.some((r) => r.status === "applied" || r.status === "partial") ?? false;
   switch (a.status) {
     case "pending": {
       const needs = clip(requiredText(a.batch.required, false, FOOTER_CHANNEL_SCOPES), FOOTER_LIMIT - 60);
@@ -150,6 +150,8 @@ function opLine(rawSummary: string, result: OpResult | undefined, prefixed: bool
       return `- ⏭️ ${summary}`;
     case "drifted":
       return `- ⚠️ ${summary}: changed since this was proposed`;
+    case "partial":
+      return `- ⚠️ ${summary}: partly applied: ${inline(result.error)}`;
   }
 }
 
@@ -157,10 +159,13 @@ function button(id: string, action: ApprovalButtonAction, label: string, style: 
   return new ButtonBuilder().setCustomId(`${SA_BTN_PREFIX}${id}:${action}`).setLabel(label).setStyle(style);
 }
 
+function linesLength(lines: string[]): number {
+  return lines.reduce((n, l) => n + l.length + 1, 0);
+}
+
 /** Fits `lines` under `budget` chars (joined by "\n"), replacing the overflow with one "…and N more" line. */
 function fitLines(lines: string[], budget: number, more: (n: number) => string): string[] {
-  const total = lines.reduce((n, l) => n + l.length + 1, 0);
-  if (total <= budget) return lines;
+  if (linesLength(lines) <= budget) return lines;
   const kept: string[] = [];
   let used = 0;
   for (const [i, line] of lines.entries()) {
@@ -176,8 +181,15 @@ function fitLines(lines: string[], budget: number, more: (n: number) => string):
   return kept;
 }
 
-export function renderCard(approval: StoredApproval): ActionPayload {
-  const { batch, status, results } = approval;
+interface CardText {
+  body: string;
+  footer: string;
+  /** False when any op line or warning had to be left off the card. */
+  complete: boolean;
+}
+
+function cardText(approval: StoredApproval): CardText {
+  const { batch, results } = approval;
   const header = `<@${approval.requesterId}> wants to change server settings${approval.requesterTainted ? " (in a multi-user thread)" : ""}`;
   const warnings = [...new Set(batch.warnings.map((w) => `⚠️ ${inline(w.text)}`))];
   const footer = clip(`-# ${footerFor(approval)}`, FOOTER_LIMIT);
@@ -188,20 +200,35 @@ export function renderCard(approval: StoredApproval): ActionPayload {
 
   // Header, footer and the separators between the body and footer always fit.
   const fixed = header.length + 1 + footer.length + 2;
-  const warnLines = fitLines(warnings, Math.max(0, Math.floor((CARD_TEXT_LIMIT - fixed) / 2)), (n) => `⚠️ …and ${plural(n, "more warning")}`);
-  const warnLen = warnLines.reduce((n, l) => n + l.length + 1, 0);
-  const opBudget = CARD_TEXT_LIMIT - fixed - warnLen - 1;
+  const warnBudget = Math.max(0, Math.floor((CARD_TEXT_LIMIT - fixed) / 2));
+  const warnLines = fitLines(warnings, warnBudget, (n) => `⚠️ …and ${plural(n, "more warning")}`);
+  const opBudget = CARD_TEXT_LIMIT - fixed - linesLength(warnLines) - 1;
   const fittedOps = fitLines(opLines, opBudget, (n) => `- …and ${n} more (see Details)`);
 
-  const body = [header, ...warnLines, "", ...fittedOps].join("\n");
+  const full = [header, ...warnLines, "", ...fittedOps].join("\n");
+  const body = clip(full, CARD_TEXT_LIMIT - footer.length);
+  const complete = linesLength(warnings) <= warnBudget && linesLength(opLines) <= opBudget && body === full;
+  return { body, footer, complete };
+}
+
+/** True when the pending card for `approval` shows every op line and warning. */
+export function cardFits(approval: StoredApproval): boolean {
+  return cardText(approval).complete;
+}
+
+export function renderCard(approval: StoredApproval): ActionPayload {
+  const { status, results } = approval;
+  const { body, footer, complete } = cardText(approval);
   const container = new ContainerBuilder()
     .setAccentColor(accentFor(status, results))
-    .addTextDisplayComponents(text(clip(body, CARD_TEXT_LIMIT - footer.length)), text(footer));
+    .addTextDisplayComponents(text(body), text(footer));
 
   if (status === "pending") {
+    // A card that hides ops can't be approved: the approver must see everything first.
+    const approve = complete ? [button(approval.id, "approve", "Approve", ButtonStyle.Success)] : [];
     container.addActionRowComponents(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
-        button(approval.id, "approve", "Approve", ButtonStyle.Success),
+        ...approve,
         button(approval.id, "reject", "Reject", ButtonStyle.Danger),
         button(approval.id, "details", "Details", ButtonStyle.Secondary),
       ),

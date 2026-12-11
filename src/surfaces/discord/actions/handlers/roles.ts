@@ -11,6 +11,7 @@ import {
 } from "../../../../core/tools/serverActions/ops.ts";
 import {
   DriftError,
+  PartialError,
   type ApplyContext,
   type ApplyOutcome,
   type DetailBlock,
@@ -369,6 +370,34 @@ function mention(id: string): string {
 
 // ── role.edit ────────────────────────────────────────────────────────────────
 
+type RoleLookup = { get(id: string): { permissions: { bitfield: bigint } } | undefined };
+
+export const ROLE_LOCKOUT_ERROR = "This would remove the bot's ability to manage roles. Keep Manage Roles on one of the bot's roles, or grant it through another role first.";
+
+/** The bot's guild permissions come from its roles, so removing Manage Roles (or Administrator) from them can lock it out. */
+export function roleEditLockoutError(guild: Guild, me: GuildMember, roles: RoleLookup, ops: readonly RoleEditOp[]): string | null {
+  if (guild.ownerId === me.id) return null;
+  const held = new Set<string>([guild.id, ...(me.roles?.cache?.keys() ?? [])]);
+  if (!ops.some((op) => held.has(op.role) && op.permissionsRemove?.length)) return null;
+  const after = new Map<string, bigint>();
+  for (const id of held) after.set(id, roles.get(id)?.permissions.bitfield ?? 0n);
+  const canManage = (bits: bigint) => (bits & (PermissionFlagsBits.Administrator | PermissionFlagsBits.ManageRoles)) !== 0n;
+  const total = () => {
+    let t = 0n;
+    for (const bits of after.values()) t |= bits;
+    return t;
+  };
+  if (!canManage(total())) return null;
+  // Ops apply in order, so the bot must keep the permission after every step, not just at the end.
+  for (const op of ops) {
+    const bits = after.get(op.role);
+    if (bits === undefined) continue;
+    after.set(op.role, (bits | bitsOf(op.permissionsAdd ?? [])) & ~bitsOf(op.permissionsRemove ?? []));
+    if (!canManage(total())) return ROLE_LOCKOUT_ERROR;
+  }
+  return null;
+}
+
 interface EditSnapshot {
   roleId: string;
   permissions?: Partial<Record<PermissionFlag, boolean>>;
@@ -501,7 +530,7 @@ async function applyEdit(ctx: ApplyContext, prepared: PreparedOp): Promise<Apply
   if (snap.unicodeEmoji !== undefined && role.unicodeEmoji !== snap.unicodeEmoji) throw new DriftError(`${mention(role.id)}'s icon changed since this was proposed`);
 
   const perms = editChanges(op, role);
-  const bot = botProblem(guild, me, roles.sorted, [role.id], perms.toggled, mention);
+  const bot = botProblem(guild, me, roles.sorted, [role.id], perms.toggled, mention) ?? roleEditLockoutError(guild, me, roles.byId, [op]);
   if (bot) throw new Error(bot);
 
   const changes = {
@@ -705,12 +734,13 @@ async function applyCreate(ctx: ApplyContext, prepared: PreparedOp): Promise<App
   if (!anchor || !anchorId) return { createdId: created.id };
 
   // The create response doesn't shift the cached positions of other roles, so place from a fresh fetch.
-  // A placement failure fails the op so later ops that reference this role are skipped.
+  // A placement failure leaves the op partial, so later ops that reference this role are skipped.
   try {
     await placeAndPatch(ctx, await liveRoles(guild), created.id, anchorId, anchor.where);
   } catch (err) {
-    throw new Error(
+    throw new PartialError(
       `created ${mention(created.id)} but couldn't place it ${anchor.where} ${mention(anchorId)}: ${err instanceof Error ? err.message : String(err)}`,
+      created.id,
     );
   }
   return { createdId: created.id };

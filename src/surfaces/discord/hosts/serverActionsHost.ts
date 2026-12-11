@@ -39,7 +39,7 @@ import { addOpsToDraft, type AddOpsResult, type DraftTool } from "../../../core/
 import { claimApproval, finishApproval, insertApproval, listPendingApprovals, newApprovalId, setApprovalMessageId } from "../../../db/pendingApprovals.ts";
 import { getLogger } from "../../../logger.ts";
 import { prepareBatch } from "../actions/batch.ts";
-import { renderCard, type ActionPayload } from "../actions/layout.ts";
+import { cardFits, renderCard, type ActionPayload } from "../actions/layout.ts";
 import { APPROVAL_TTL_MS, type PreparedBatch, type StoredApproval } from "../actions/types.ts";
 
 const log = getLogger("server-actions");
@@ -230,6 +230,9 @@ export class DiscordServerActionsHost implements ServerActionsHost {
         expiresAt: now + APPROVAL_TTL_MS,
         decidedAt: null,
       };
+      if (!cardFits(approval)) {
+        return { errors: [`These ${ops.length} changes don't all fit on one approval card. Split them into smaller batches (discard_draft, then draft and submit each part separately).`] };
+      }
       insertApproval(approval, this.orm);
       let message: { id: string; delete?(): Promise<unknown> };
       try {

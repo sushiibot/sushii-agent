@@ -154,7 +154,11 @@ const SCHEMAS: { [K in OpKind]: Schema<K> } = {
       keywords: z.array(keyword).max(1000).optional(),
       regex: z.array(regex).max(10).optional(),
       allow: z.array(keyword).max(1000).optional(),
-      presets: z.array(z.enum(["profanity", "sexual_content", "slurs"])).optional(),
+      presets: z
+        .array(z.enum(["profanity", "sexual_content", "slurs"]))
+        .max(3)
+        .refine((p) => new Set(p).size === p.length, { message: "must not repeat a preset" })
+        .optional(),
       mentionLimit: int(1, 50).optional(),
       actions,
       exemptRoles: z.array(entity).max(20).optional(),
@@ -376,6 +380,9 @@ function writesOverwritesOf(fp: OpFootprint, channel: string): boolean {
 function pairConflict(later: OpFootprint, earlier: OpFootprint): string | null {
   if (later.cloneSource && writesOverwritesOf(earlier, later.cloneSource)) {
     return `the clone copies channel ${later.cloneSource}'s overwrites as they are now, so it can't follow a change to them; submit the clone as a separate request`;
+  }
+  if (later.cloneSource && earlier.keys.some((k) => k.key === `channel.edit:${later.cloneSource}`)) {
+    return `the clone copies channel ${later.cloneSource}'s settings as they are now, so it can't follow an edit to them; submit the clone as a separate request`;
   }
   const a = later;
   const b = earlier;

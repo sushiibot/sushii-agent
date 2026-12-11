@@ -28,6 +28,7 @@ import {
 } from "../../../../core/tools/serverActions/ops.ts";
 import {
   DriftError,
+  PartialError,
   type ApplyContext,
   type DetailBlock,
   type OpHandler,
@@ -344,6 +345,14 @@ function describeOverwriteChange(
   return { toggled, detail, warnings, error };
 }
 
+/** A sync replaces the whole overwrite list, so targets the category lacks would be silently dropped. */
+function syncDropsError(guild: Guild, ch: Channel, before: OverwriteMap, dest: OverwriteMap): string | null {
+  const dropped = Object.keys(before).filter((id) => !isEmpty(toBits(before[id])) && isEmpty(toBits(dest[id])));
+  if (!dropped.length) return null;
+  const names = dropped.map((id) => (id === guild.id ? "@everyone" : before[id]!.type === OverwriteType.Member ? `<@${id}>` : `<@&${id}>`));
+  return `Syncing <#${ch.id}> would drop its overwrites for ${names.join(", ")}, which the category doesn't have. Clear those with overwrite.clear in a separate request first, then sync.`;
+}
+
 function toggledFor(scope: PermissionScope, bits: bigint): ToggledPermissions[] {
   return bits ? [{ scope, bits: bitsToFlags(bits) }] : [];
 }
@@ -400,7 +409,14 @@ async function applyPlan(ctx: ApplyContext, snap: PlanSnapshot): Promise<void> {
     botOverwriteBitsError(guild, me, ch, parent, toggled) ??
     botLockoutError(guild, me, ch.type, live, planMaps(live, resolved), `<#${ch.id}>`);
   if (bitsError) throw new Error(bitsError);
-  for (const t of resolved) await writeOverwrite(guild, ch.id, t.id, t.after, ctx.reason);
+  for (const [i, t] of resolved.entries()) {
+    try {
+      await writeOverwrite(guild, ch.id, t.id, t.after, ctx.reason);
+    } catch (err) {
+      if (i === 0) throw err;
+      throw new PartialError(`${i} of ${resolved.length} overwrite changes were written, then one failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 }
 
 interface ResolvedTarget {
@@ -609,6 +625,8 @@ const channelSync: OpHandler<"channel.sync"> = {
     const before = overwriteMapOf(ch.permissionOverwrites.cache);
     const after = overwriteMapOf(parent.permissionOverwrites.cache);
     if (sameOverwriteMaps(before, after)) return fail(`<#${ch.id}> is already synced with ${parent.name}`);
+    const dropsError = syncDropsError(guild, ch, before, after);
+    if (dropsError) return fail(dropsError);
 
     const change = describeOverwriteChange(ctx, ch, before, after, parent);
     const error = botMissingError(permsIn(me, ch), channelNeeds(ch, ["ManageChannels", "ManageRoles"]), where(ch)) ?? change.error;
@@ -639,6 +657,7 @@ const channelSync: OpHandler<"channel.sync"> = {
       throw new DriftError(`${md(parent.name)}'s permissions changed since this was proposed`);
     }
     const error =
+      syncDropsError(guild, ch, snap.channel, snap.parent) ??
       botMissingError(permsIn(me, ch), channelNeeds(ch, ["ManageChannels", "ManageRoles"]), where(ch)) ??
       botOverwriteBitsError(guild, me, ch, parent, toggledBetween(snap.channel, snap.parent)) ??
       botLockoutError(guild, me, ch.type, snap.channel, snap.parent, `<#${ch.id}>`);
@@ -755,6 +774,8 @@ const channelMove: OpHandler<"channel.move"> = {
       if (!destCategory) return fail("syncPermissions can't target a category created in this batch; set overwrites on the new channel instead");
       const before = overwriteMapOf(ch.permissionOverwrites.cache);
       const dest = overwriteMapOf(destCategory.permissionOverwrites.cache);
+      const dropsError = syncDropsError(guild, ch, before, dest);
+      if (dropsError) return fail(dropsError);
       const change = describeOverwriteChange(ctx, ch, before, dest, destCategory);
       required.push({ scope: channelScope(ch.id), permissions: ["ManageRoles"] }, ...adminIfManageRoles(change.toggled));
       toggled = toggledFor(channelScope(ch.id), change.toggled);
@@ -811,7 +832,8 @@ const channelMove: OpHandler<"channel.move"> = {
       botMissingError(permsIn(me, ch), channelNeeds(ch, ["ManageChannels"]), where(ch)) ??
       botMissingError(permsIn(me, dest), scopeNeeds(dest, ["ManageChannels"]), where(dest));
     if (!error && snap.sync) {
-      error = botMissingError(permsIn(me, ch), ["ManageRoles"], where(ch)) ??
+      error = syncDropsError(guild, ch, snap.sync.channel, snap.sync.dest) ??
+        botMissingError(permsIn(me, ch), ["ManageRoles"], where(ch)) ??
         botOverwriteBitsError(guild, me, ch, dest, toggledBetween(snap.sync.channel, snap.sync.dest)) ??
         botLockoutError(guild, me, ch.type, snap.sync.channel, snap.sync.dest, `<#${ch.id}>`);
     }
@@ -821,7 +843,11 @@ const channelMove: OpHandler<"channel.move"> = {
     const body = buildPositionsBody(siblings, ch, after, snap.parentChanges ? { id: destId, lockPermissions: lockInRequest } : null);
     await guild.client.rest.patch(Routes.guildChannels(guild.id), { body, reason: ctx.reason });
     if (snap.sync && !lockInRequest) {
-      await (ch as unknown as Editable).edit({ permissionOverwrites: overwriteList(snap.sync.dest), reason: ctx.reason });
+      try {
+        await (ch as unknown as Editable).edit({ permissionOverwrites: overwriteList(snap.sync.dest), reason: ctx.reason });
+      } catch (err) {
+        throw new PartialError(`moved #${md(ch.name)} but couldn't sync its permissions: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     return {};
   },
@@ -834,6 +860,15 @@ interface CloneSnapshot {
   parentId: string | null;
   overwrites: OverwriteMap;
   name: string;
+  /** The source settings `clone()` copies, as reviewed. */
+  settings: CloneSettings;
+}
+
+const CLONE_FIELDS = ["type", "topic", "nsfw", "bitrate", "userLimit", "rateLimitPerUser"] as const;
+type CloneSettings = Record<(typeof CLONE_FIELDS)[number], unknown>;
+
+function cloneSettings(ch: Channel): CloneSettings {
+  return Object.fromEntries(CLONE_FIELDS.map((k) => [k, prop<unknown>(ch, k) ?? null])) as CloneSettings;
 }
 
 function newChannelDiffs(guild: Guild, ctx: PrepareContext | null, map: OverwriteMap): DetailBlock[] {
@@ -885,7 +920,7 @@ const channelClone: OpHandler<"channel.clone"> = {
       botCreateBitsError(guild, me, bits);
     if (error) return fail(error);
 
-    const snapshot: CloneSnapshot = { sourceId: src.id, parentId: parent?.id ?? null, overwrites, name };
+    const snapshot: CloneSnapshot = { sourceId: src.id, parentId: parent?.id ?? null, overwrites, name, settings: cloneSettings(src) };
     const detail: DetailBlock[] = [{ kind: "text", text: `Copies <#${src.id}>'s settings and ${Object.keys(overwrites).length} permission overwrite(s)` }];
     return {
       index,
@@ -907,6 +942,9 @@ const channelClone: OpHandler<"channel.clone"> = {
     if (!sameOverwriteMaps(overwriteMapOf(src.permissionOverwrites.cache), snap.overwrites)) {
       throw new DriftError(`#${md(src.name)}'s permissions changed since this was proposed`);
     }
+    const live = cloneSettings(src);
+    const changed = CLONE_FIELDS.find((k) => live[k] !== snap.settings?.[k]);
+    if (changed) throw new DriftError(`#${md(src.name)}'s settings changed since this was proposed`);
     const parent = snap.parentId ? await fetchChannel(guild, snap.parentId) : null;
     const bits = allBits(snap.overwrites);
     const error =
@@ -1216,6 +1254,7 @@ const channelEdit: OpHandler<"channel.edit"> = {
       const field = EDIT_FIELDS[key];
       if (field.read(ch) !== before) throw new DriftError(`#${md(ch.name)}'s ${field.label.toLowerCase()} changed since this was proposed`);
       const value = op[key];
+      if (value === before) continue;
       options[field.option] = field.toOption ? field.toOption(value) : value;
     }
     const error = editBotError(ctx.me, ch);

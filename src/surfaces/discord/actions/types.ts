@@ -128,6 +128,14 @@ export class DriftError extends Error {
   }
 }
 
+/** Thrown by `apply` when some writes landed before a later one failed. */
+export class PartialError extends Error {
+  constructor(message: string, public readonly createdId?: string) {
+    super(message);
+    this.name = "PartialError";
+  }
+}
+
 /** Thrown by `ApplyContext.resolve` when a referenced op failed or was skipped. */
 export class SkippedError extends Error {
   constructor(public readonly dependsOnIndex: number) {
@@ -152,6 +160,8 @@ export type OpResult =
   | { index: number; status: "applied"; note?: string; createdId?: string }
   | { index: number; status: "failed"; error: string }
   | { index: number; status: "drifted"; error: string }
+  /** Some writes landed, then one failed; `createdId` is set when an entity was created. */
+  | { index: number; status: "partial"; error: string; createdId?: string }
   | { index: number; status: "skipped"; dependsOn: number };
 
 export type ApproverCheck =

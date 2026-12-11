@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Guild } from "discord.js";
 import type { Op, OpKind } from "../../../core/tools/serverActions/ops.ts";
 import { applyBatch, shortError } from "./apply.ts";
-import { DriftError, type ApplyContext, type ApplyOutcome, type OpHandler, type PreparedBatch, type PreparedOp } from "./types.ts";
+import { DriftError, PartialError, type ApplyContext, type ApplyOutcome, type OpHandler, type PreparedBatch, type PreparedOp } from "./types.ts";
 
 function makeGuild(fetchMeFails = false): { guild: Guild; fetches: unknown[] } {
   const fetches: unknown[] = [];
@@ -112,6 +112,21 @@ describe("applyBatch", () => {
     expect(results[1]).toEqual({ index: 1, status: "failed", error: "line one" });
     expect(results[2]).toEqual({ index: 2, status: "failed", error: "plain string" });
     expect(results[3]).toEqual({ index: 3, status: "failed", error: "no handler for role.edit" });
+  });
+
+  test("a PartialError becomes partial with its created id, and dependents are skipped", async () => {
+    const h = handler(async (_ctx, p) => {
+      if (p.index === 0) throw new PartialError("created <@&9> but couldn't place it", "9");
+      return {};
+    });
+    const results = await applyBatch(makeGuild().guild, batchOf([
+      prepared(0, { kind: "role.create", ref: "r", name: "R", above: "5" }),
+      prepared(1, { kind: "channel.lock", channel: "7", allowRoles: ["$ref:r"] }, [0]),
+    ]), "r", [h]);
+    expect(results).toEqual([
+      { index: 0, status: "partial", error: "created <@&9> but couldn't place it", createdId: "9" },
+      { index: 1, status: "skipped", dependsOn: 0 },
+    ]);
   });
 
   test("a failed bot member fetch fails every op", async () => {

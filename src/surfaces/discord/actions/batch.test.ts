@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ChannelType, type Guild, type GuildMember } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type Guild, type GuildMember } from "discord.js";
 import type { Op, OpKind } from "../../../core/tools/serverActions/ops.ts";
 import { prepareBatch, typedRefUses } from "./batch.ts";
 import type { OpHandler, PrepareContext, PreparedOp } from "./types.ts";
@@ -60,6 +60,20 @@ describe("prepareBatch", () => {
     const { guild, calls } = makeGuild();
     await prepareBatch(guild, [{ kind: "channel.sync", channel: "1" }], [fakeHandler(ALL_KINDS)]);
     expect(calls).toEqual(['fetchMe:{"force":true}', "roles", "channels"]);
+  });
+
+  test("rejects role edits that together remove the bot's Manage Roles", async () => {
+    const { guild } = makeGuild();
+    const perms = (bits: bigint) => ({ permissions: { bitfield: bits } });
+    const roles = new Map([[GUILD_ID, perms(0n)], ["201", perms(PermissionFlagsBits.ManageRoles)], ["202", perms(PermissionFlagsBits.ManageRoles)]]);
+    Object.assign(guild, { ownerId: "owner" });
+    Object.assign(guild.roles, { fetch: async () => roles });
+    Object.assign(guild.members, { fetchMe: async () => ({ id: "bot", roles: { cache: new Map([["201", {}], ["202", {}]]) } }) });
+    const one: Op = { kind: "role.edit", role: "201", permissionsRemove: ["ManageRoles"] };
+    const two: Op = { kind: "role.edit", role: "202", permissionsRemove: ["ManageRoles"] };
+    expect((await prepareBatch(guild, [one], [fakeHandler(ALL_KINDS)])).ok).toBe(true);
+    const errors = errorsOf(await prepareBatch(guild, [one, two], [fakeHandler(ALL_KINDS)]));
+    expect(errors).toEqual([expect.stringContaining("op 1, op 2 (role.edit): This would remove the bot's ability to manage roles")]);
   });
 
   test("rejects duplicate ref names", async () => {

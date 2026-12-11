@@ -215,7 +215,7 @@ describe("handleServerActionsButton: approve", () => {
     await handleServerActionsButton(interaction, deps);
 
     expect(events.map((e) => e.type)).toEqual(["defer", "edit"]);
-    expect(calls.map((c) => c.type)).toEqual(["check", "claim", "apply", "finish", "note"]);
+    expect(calls.map((c) => c.type)).toEqual(["check", "claim", "check", "apply", "finish", "note"]);
     expect(calls.find((c) => c.type === "claim")!.arg).toEqual({ id: "abc123defg", by: "approver", now: NOW });
     expect(calls.find((c) => c.type === "apply")!.arg).toBe(
       "sushii-agent #abc123defg · requested by requester-name (requester) · approved by approver-name (approver)",
@@ -228,6 +228,48 @@ describe("handleServerActionsButton: approve", () => {
     expect(notes[0]!.text).toContain("op 1 (Rename channel 0): applied");
     expect(notes[0]!.text).not.toContain("**");
     expectNoPings(events);
+  });
+
+  test("a denial on the re-check right before apply finishes the row as failed without applying", async () => {
+    const { interaction, events } = fakeInteraction();
+    const { deps, calls, notes } = fakeDeps();
+    let checks = 0;
+    deps.checkApprover = async (_g, userId) => {
+      calls.push({ type: "check", arg: userId });
+      return ++checks === 1 ? { ok: true } : { ok: false, reason: { kind: "role_too_low", roleId: "5" } };
+    };
+    await handleServerActionsButton(interaction, deps);
+    expect(calls.map((c) => c.type)).toEqual(["check", "claim", "check", "finish", "note"]);
+    const finish = calls.find((c) => c.type === "finish")!.arg as { status: string; results: OpResult[] };
+    expect(finish.status).toBe("failed");
+    expect(finish.results.every((r) => r.status === "failed")).toBe(true);
+    expect(events.map((e) => e.type)).toEqual(["defer", "edit", "followUp"]);
+    expect(payloadText(events[1]!.payload)).not.toContain("sa:abc123defg:approve");
+    expect(payloadText(events[2]!.payload)).toContain("above your highest role");
+    expect(notes[0]!.text).toContain("nothing was applied");
+    expectNoPings(events);
+  });
+
+  test("server actions switched off before apply aborts without applying", async () => {
+    const { interaction, events } = fakeInteraction();
+    const { deps, calls } = fakeDeps();
+    let enabledChecks = 0;
+    deps.isEnabled = () => ++enabledChecks === 1;
+    await handleServerActionsButton(interaction, deps);
+    expect(calls.map((c) => c.type)).toEqual(["check", "claim", "check", "finish", "note"]);
+    expect((calls.find((c) => c.type === "finish")!.arg as { status: string }).status).toBe("failed");
+    expect(payloadText(events[events.length - 1]!.payload)).toContain("turned off");
+  });
+
+  test("approve is refused when the card can't show every op", async () => {
+    const big = batch(1);
+    big.ops = Array.from({ length: 10 }, (_, i) => ({ ...big.ops[0]!, index: i, summary: "x".repeat(600) }));
+    const { interaction, events } = fakeInteraction();
+    const { deps, calls } = fakeDeps({ row: approval({ batch: big }) });
+    await handleServerActionsButton(interaction, deps);
+    expect(events.map((e) => e.type)).toEqual(["reply"]);
+    expect(payloadText(events[0]!.payload)).toContain("smaller batches");
+    expect(calls).toEqual([]);
   });
 
   test("denial follows up with the denial and never claims", async () => {
@@ -360,6 +402,7 @@ describe("handleServerActionsButton: approve", () => {
     expect(finishStatus([{ index: 0, status: "applied" }, { index: 1, status: "skipped", dependsOn: 0 }])).toBe("partial");
     expect(finishStatus([{ index: 0, status: "failed", error: "x" }])).toBe("failed");
     expect(finishStatus([])).toBe("failed");
+    expect(finishStatus([{ index: 0, status: "partial", error: "x", createdId: "9" }])).toBe("partial");
   });
 
   test("a throwing apply still finishes the row as failed", async () => {

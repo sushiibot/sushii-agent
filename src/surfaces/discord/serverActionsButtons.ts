@@ -12,9 +12,9 @@ import {
 import { getLogger } from "../../logger.ts";
 import { applyBatch, shortError } from "./actions/apply.ts";
 import { checkApprover } from "./actions/approver.ts";
-import { renderCard, renderDenial, renderDetails, renderSubmitError, type ActionPayload } from "./actions/layout.ts";
+import { cardFits, renderCard, renderDenial, renderDetails, renderSubmitError, type ActionPayload } from "./actions/layout.ts";
 import { auditReason } from "./actions/reason.ts";
-import { SA_BTN_PREFIX, type ApprovalButtonAction, type ApproverCheck, type OpResult, type PreparedBatch, type StoredApproval } from "./actions/types.ts";
+import { SA_BTN_PREFIX, type ApprovalButtonAction, type ApproverCheck, type ApproverDenial, type OpResult, type PreparedBatch, type StoredApproval } from "./actions/types.ts";
 
 const log = getLogger("surfaces/discord/server-actions");
 
@@ -138,7 +138,7 @@ function parseCustomId(customId: string): { id: string; action: ApprovalButtonAc
 export function finishStatus(results: OpResult[]): FinishStatus {
   const applied = results.filter((r) => r.status === "applied").length;
   if (results.length > 0 && applied === results.length) return "applied";
-  return applied === 0 ? "failed" : "partial";
+  return applied === 0 && !results.some((r) => r.status === "partial") ? "failed" : "partial";
 }
 
 function plainSummary(summary: string): string {
@@ -160,6 +160,8 @@ function opOutcomeLines(batch: PreparedBatch, results: OpResult[]): string[] {
         return `${label}: not applied, the server changed since it was proposed: ${noteSafe(r.error, ERROR_MAX)}`;
       case "skipped":
         return `${label}: skipped, depends on op ${r.dependsOn + 1}`;
+      case "partial":
+        return `${label}: partly applied: ${noteSafe(r.error, ERROR_MAX)}${r.createdId ? ` (created id ${r.createdId})` : ""}`;
     }
   });
 }
@@ -196,6 +198,8 @@ export async function handleServerActionsButton(interaction: ApprovalInteraction
   }
 }
 
+const DISABLED_TEXT = "Server actions are turned off for this server, so this request can't be approved.";
+
 async function handleClick(interaction: ApprovalInteraction, deps: ServerActionsButtonDeps): Promise<void> {
   const parsed = parseCustomId(interaction.customId);
   if (!parsed) return;
@@ -221,7 +225,11 @@ async function handleClick(interaction: ApprovalInteraction, deps: ServerActions
   }
   // Reject and cancel stay available so a card can still be closed after the module is switched off.
   if (parsed.action === "approve" && !deps.isEnabled(row.guildId)) {
-    await interaction.reply(ephemeral("Server actions are turned off for this server, so this request can't be approved."));
+    await interaction.reply(ephemeral(DISABLED_TEXT));
+    return;
+  }
+  if (parsed.action === "approve" && !cardFits(row)) {
+    await interaction.reply(ephemeral("This request has more changes than its card can show, so it can't be approved. Reject it and ask for smaller batches."));
     return;
   }
 
@@ -248,7 +256,25 @@ async function approve(interaction: ApprovalInteraction, row: StoredApproval, de
     await interaction.followUp(ephemeral("Already decided or expired."));
     return;
   }
-  const requester = { id: claimed.requesterId, username: await deps.fetchUsername(claimed.requesterId) };
+  let requester: { id: string; username: string };
+  let recheck: Awaited<ReturnType<ServerActionsButtonDeps["checkApprover"]>>;
+  try {
+    requester = { id: claimed.requesterId, username: await deps.fetchUsername(claimed.requesterId) };
+    // Permissions or the module switch may have changed during the awaits since the click-time check.
+    recheck = await deps.checkApprover(guild, approver.id, claimed.batch);
+  } catch (err) {
+    log.error({ err, approvalId: claimed.id }, "server-actions pre-apply check threw");
+    await abortClaimed(interaction, claimed, approver, deps, { error: shortError(err) });
+    return;
+  }
+  if (!recheck.ok) {
+    await abortClaimed(interaction, claimed, approver, deps, { denial: recheck.reason });
+    return;
+  }
+  if (!deps.isEnabled(claimed.guildId)) {
+    await abortClaimed(interaction, claimed, approver, deps, { disabled: true });
+    return;
+  }
 
   let results: OpResult[];
   try {
@@ -270,6 +296,33 @@ async function approve(interaction: ApprovalInteraction, row: StoredApproval, de
   const outcome: StoredApproval = { ...(stored ?? claimed), status, results, decidedAt };
   await editClickedCard(interaction, outcome);
   note(deps, outcome, approvedNote(outcome, approver, status, results, stored?.status ?? null));
+}
+
+type AbortCause = { denial: ApproverDenial } | { disabled: true } | { error: string };
+
+async function abortClaimed(
+  interaction: ApprovalInteraction,
+  claimed: StoredApproval,
+  approver: { id: string; username: string },
+  deps: ServerActionsButtonDeps,
+  cause: AbortCause,
+): Promise<void> {
+  const error =
+    "denial" in cause
+      ? "not applied: the approver no longer has the needed permissions"
+      : "disabled" in cause
+        ? "not applied: server actions were turned off"
+        : `not applied: ${cause.error}`;
+  const results: OpResult[] = claimed.batch.ops.map((p) => ({ index: p.index, status: "failed", error }));
+  const decidedAt = deps.now();
+  deps.finishApproval(claimed.id, "failed", results, decidedAt);
+  const stored = deps.getApproval(claimed.id);
+  log.warn({ approvalId: claimed.id, guildId: claimed.guildId, approverId: approver.id, cause: Object.keys(cause)[0] }, "server-actions approval aborted before apply");
+  const outcome: StoredApproval = { ...(stored ?? claimed), status: "failed", results, decidedAt };
+  note(deps, outcome, approvedNote(outcome, approver, "failed", results, stored?.status ?? null));
+  await editClickedCard(interaction, outcome);
+  const reply = "denial" in cause ? renderDenial(cause.denial) : "disabled" in cause ? ephemeral(DISABLED_TEXT) : ephemeral(`Not applied: ${cause.error}`);
+  await interaction.followUp(reply).catch((err: unknown) => log.warn({ err, approvalId: claimed.id }, "abort follow-up failed"));
 }
 
 async function reject(interaction: ApprovalInteraction, row: StoredApproval, deps: ServerActionsButtonDeps): Promise<void> {

@@ -35,10 +35,10 @@ function makeRule(d: RuleData) {
     enabled: d.enabled,
     triggerType: d.triggerType,
     triggerMetadata: {
-      keywordFilter: d.keywordFilter ?? [],
-      regexPatterns: d.regexPatterns ?? [],
-      presets: [],
-      allowList: d.allowList ?? [],
+      keywordFilter: [...(d.keywordFilter ?? [])],
+      regexPatterns: [...(d.regexPatterns ?? [])],
+      presets: [] as number[],
+      allowList: [...(d.allowList ?? [])],
       mentionTotalLimit: null,
       mentionRaidProtectionEnabled: false,
     },
@@ -181,29 +181,64 @@ describe("automod.edit keyword merge", () => {
     expect(prepared.summary).toEndWith("`x4` +3 more");
   });
 
-  test("apply merges on top of live state and notes per-entry drift", async () => {
+  test("apply writes exactly the previewed lists", async () => {
     const env = makeEnv([keywordRule]);
-    const prepared = await prepareOk(env, { kind: "automod.edit", rule: "rule1", keywordsAdd: ["dlscord", "nitro-drop"], keywordsRemove: ["steamgift"] });
-    // Someone else adds one of ours and removes the one we wanted to remove.
-    env.rules.get("rule1")!.triggerMetadata.keywordFilter = ["discord-nitro", "free-nitro", "DLSCORD", "other"];
+    const prepared = await prepareOk(env, { kind: "automod.edit", rule: "rule1", keywordsAdd: ["dlscord", "Free-Nitro"], keywordsRemove: ["steamgift"] });
     const ctx = applyCtx(env);
     const out = await editHandler.apply(ctx, prepared);
     expect(env.edits).toHaveLength(1);
     const meta = env.edits[0].opts.triggerMetadata as { keywordFilter: string[]; regexPatterns: string[]; allowList: string[] };
-    expect(meta.keywordFilter).toEqual(["discord-nitro", "free-nitro", "DLSCORD", "other", "nitro-drop"]);
+    expect(meta.keywordFilter).toEqual(["discord-nitro", "free-nitro", "dlscord"]);
     expect(meta.regexPatterns).toEqual([]);
     expect(meta.allowList).toEqual([]);
     expect(env.edits[0].opts.reason).toBe(ctx.reason);
-    expect(out.note).toBe("1 already present, 1 already absent");
+    expect(out.note).toBe("1 already present");
   });
 
-  test("apply with every entry already applied writes nothing", async () => {
-    const env = makeEnv([keywordRule]);
+  test("any change to the rule's lists, actions, enabled flag or exemptions since prepare is drift", async () => {
+    const mutations: ((r: ReturnType<typeof makeRule>) => void)[] = [
+      (r) => r.triggerMetadata.keywordFilter.push("NEW1"),
+      (r) => (r.triggerMetadata.regexPatterns = ["x+"]),
+      (r) => (r.triggerMetadata.allowList = ["ok"]),
+      (r) => (r.actions = []),
+      (r) => (r.enabled = !r.enabled),
+      (r) => r.exemptRoles.set("r-vip", undefined),
+      (r) => r.exemptChannels.set("c-text", undefined),
+      (r) => (r.triggerMetadata.presets = [1]),
+    ];
+    for (const mutate of mutations) {
+      const env = makeEnv([keywordRule]);
+      const prepared = await prepareOk(env, { kind: "automod.edit", rule: "rule1", keywordsAdd: ["new1"] });
+      mutate(env.rules.get("rule1")!);
+      await expect(editHandler.apply(applyCtx(env), prepared)).rejects.toThrow(/changed since the card was posted/);
+      expect(env.edits).toHaveLength(0);
+    }
+  });
+
+  test("a reordered list or action set is not drift", async () => {
+    const actions = [{ type: AutoModerationActionType.BlockMessage }, { type: AutoModerationActionType.SendAlertMessage, metadata: { channelId: "c-text" } }];
+    const env = makeEnv([{ ...keywordRule, actions }]);
     const prepared = await prepareOk(env, { kind: "automod.edit", rule: "rule1", keywordsAdd: ["new1"] });
-    env.rules.get("rule1")!.triggerMetadata.keywordFilter.push("NEW1");
-    const out = await editHandler.apply(applyCtx(env), prepared);
-    expect(env.edits).toHaveLength(0);
-    expect(out.note).toContain("1 already present");
+    const live = env.rules.get("rule1")!;
+    live.triggerMetadata.keywordFilter = [...live.triggerMetadata.keywordFilter].reverse();
+    live.actions = [...live.actions].reverse();
+    await editHandler.apply(applyCtx(env), prepared);
+    expect(env.edits).toHaveLength(1);
+  });
+
+  test("the same entry in an add and a remove list is rejected", async () => {
+    const env = makeEnv([{ ...keywordRule, exemptRoles: ["r-vip"] }]);
+    const cases: Partial<AutomodEditOp>[] = [
+      { keywordsAdd: ["Spam"], keywordsRemove: ["spam"] },
+      { regexAdd: ["a+"], regexRemove: ["a+"] },
+      { allowAdd: ["ok"], allowRemove: ["OK"] },
+      { exemptRolesAdd: ["r-mod"], exemptRolesRemove: ["r-mod"] },
+      { exemptChannelsAdd: ["c-text"], exemptChannelsRemove: ["c-text"] },
+    ];
+    for (const fields of cases) {
+      const res = await prepare(env, { kind: "automod.edit", rule: "rule1", ...fields });
+      expect("error" in res && res.error).toContain("can't be in both");
+    }
   });
 
   test("removal summary", async () => {
@@ -446,6 +481,10 @@ describe("automod edge cases", () => {
       allowList: ["ok"],
       presets: [AutoModerationRuleKeywordPresetType.Profanity, AutoModerationRuleKeywordPresetType.SexualContent, AutoModerationRuleKeywordPresetType.Slurs],
     });
+  });
+
+  test("repeated presets are rejected", async () => {
+    expect(await prepareErr(makeEnv(), baseCreate({ trigger: "keyword_preset", keywords: undefined, presets: ["slurs", "slurs"] }))).toContain("must not repeat");
   });
 
   test("regex add/remove is case-sensitive", async () => {

@@ -384,6 +384,7 @@ function validateCreate(ctx: PrepareContext, op: AutomodCreateOp): string | null
   if (t === "keyword_preset" && !op.presets?.length) return "a keyword_preset rule needs at least one preset";
   if (t === "mention_spam" && op.mentionLimit === undefined) return `a mention_spam rule needs mentionLimit (1–${AUTOMOD_LIMITS.mentionLimit})`;
   if (op.presets?.some((p) => !(p in PRESET_TYPE))) return `unknown preset; use ${Object.keys(PRESET_TYPE).join(", ")}`;
+  if (op.presets && new Set(op.presets).size !== op.presets.length) return "presets must not repeat";
   if (op.mentionLimit !== undefined && (!Number.isInteger(op.mentionLimit) || op.mentionLimit < 1 || op.mentionLimit > AUTOMOD_LIMITS.mentionLimit)) {
     return `mentionLimit must be 1–${AUTOMOD_LIMITS.mentionLimit}`;
   }
@@ -494,13 +495,59 @@ const createHandler: OpHandler<"automod.create"> = {
 
 // ── automod.edit ─────────────────────────────────────────────────────────────
 
+/** The whole rule as reviewed: apply fails as drift if any of it changed, so the deltas shown are the deltas written. */
 interface EditSnapshot {
   ruleId: string;
-  name?: string;
-  enabled?: boolean;
-  actions?: NormAction[];
-  exemptRoles?: string[];
-  exemptChannels?: string[];
+  name: string;
+  enabled: boolean;
+  actions: NormAction[];
+  exemptRoles: string[];
+  exemptChannels: string[];
+  keywordFilter: string[];
+  regexPatterns: string[];
+  allowList: string[];
+  presets: number[];
+}
+
+function ruleState(rule: AutoModerationRule): Omit<EditSnapshot, "ruleId"> {
+  return {
+    name: rule.name,
+    enabled: rule.enabled,
+    actions: normalizeLiveActions(rule),
+    exemptRoles: sortedIds(rule.exemptRoles.keys()),
+    exemptChannels: sortedIds(rule.exemptChannels.keys()),
+    keywordFilter: liveList(rule, "keywordFilter"),
+    regexPatterns: liveList(rule, "regexPatterns"),
+    allowList: liveList(rule, "allowList"),
+    presets: [...(rule.triggerMetadata.presets ?? [])],
+  };
+}
+
+// Discord doesn't promise list order, so compare lists as sets.
+function sameField(key: keyof Omit<EditSnapshot, "ruleId">, a: Omit<EditSnapshot, "ruleId">, b: Omit<EditSnapshot, "ruleId">): boolean {
+  if (key === "actions") return sameActions(a.actions, b.actions);
+  const x = a[key];
+  const y = b[key];
+  if (Array.isArray(x) && Array.isArray(y)) return sameJson([...x].map(String).sort(), [...y].map(String).sort());
+  return sameJson(x, y);
+}
+
+const DRIFT_FIELD: Record<keyof Omit<EditSnapshot, "ruleId">, string> = {
+  name: "name",
+  enabled: "enabled",
+  actions: "actions",
+  exemptRoles: "exempt roles",
+  exemptChannels: "exempt channels",
+  keywordFilter: "keywords",
+  regexPatterns: "regex",
+  allowList: "allow list",
+  presets: "presets",
+};
+
+function overlap(add: readonly string[] = [], remove: readonly string[] = [], caseInsensitive = false): string[] {
+  const norm = (s: string) => (caseInsensitive ? s.toLowerCase() : s);
+  const removing = new Set(remove.map(norm));
+  return add.filter((v) => removing.has(norm(v)));
 }
 
 interface ListPlan {
@@ -558,6 +605,16 @@ function validateEditFields(ctx: PrepareContext, op: AutomodEditOp, trigger: Aut
     checkNoNewlines([...(op.regexAdd ?? []), ...(op.regexRemove ?? [])], "regex") ??
     checkNoNewlines([...(op.allowAdd ?? []), ...(op.allowRemove ?? [])], "allow list");
   if (newlineErr) return newlineErr;
+  const both: [string, string[]][] = [
+    ["keywordsAdd and keywordsRemove", overlap(op.keywordsAdd, op.keywordsRemove, true)],
+    ["regexAdd and regexRemove", overlap(op.regexAdd, op.regexRemove)],
+    ["allowAdd and allowRemove", overlap(op.allowAdd, op.allowRemove, true)],
+    ["exemptRolesAdd and exemptRolesRemove", overlap(op.exemptRolesAdd, op.exemptRolesRemove)],
+    ["exemptChannelsAdd and exemptChannelsRemove", overlap(op.exemptChannelsAdd, op.exemptChannelsRemove)],
+  ];
+  for (const [lists, values] of both) {
+    if (values.length) return `${inlineList(values.map(safe))} can't be in both ${lists}`;
+  }
   if ((op.keywordsAdd?.length || op.keywordsRemove?.length || op.regexAdd?.length || op.regexRemove?.length) && !KEYWORD_TRIGGERS.includes(trigger)) {
     return `keywords/regex only apply to keyword and member_profile rules; this rule is ${trigger}`;
   }
@@ -624,12 +681,11 @@ const editHandler: OpHandler<"automod.edit"> = {
       if (already.length) textLines.push(`${plan.label}: ${already.join(", ")}`);
     }
 
-    const snapshot: EditSnapshot = { ruleId: rule.id };
+    const snapshot: EditSnapshot = { ruleId: rule.id, ...ruleState(rule) };
     const others: string[] = [];
     const warnings: Warning[] = [];
 
     if (op.name !== undefined) {
-      snapshot.name = rule.name;
       if (op.name !== rule.name) {
         changes++;
         others.push(`rename to ${safe(op.name)}`);
@@ -637,7 +693,6 @@ const editHandler: OpHandler<"automod.edit"> = {
       }
     }
     if (op.enabled !== undefined) {
-      snapshot.enabled = rule.enabled;
       if (op.enabled !== rule.enabled) {
         changes++;
         others.push(op.enabled ? "enable" : "disable");
@@ -646,7 +701,6 @@ const editHandler: OpHandler<"automod.edit"> = {
       }
     }
     if (op.actions) {
-      snapshot.actions = liveActions;
       const oldDesc = liveActions.map(describeNormAction).join(", ") || "none";
       const newDesc = op.actions.map((a) => describeSpecAction(ctx, a)).join(", ");
       if (!sameActions(liveActions, normalizeSpecActions(op.actions, (ref) => ref))) {
@@ -661,7 +715,6 @@ const editHandler: OpHandler<"automod.edit"> = {
     ];
     for (const e of exempt) {
       if (!e.add?.length && !e.remove?.length) continue;
-      snapshot[e.key] = e.live;
       const add = (e.add ?? []).filter((id) => !e.live.includes(id));
       const remove = (e.remove ?? []).filter((id) => e.live.includes(id));
       const after = mergeSet(e.live, add, remove);
@@ -708,11 +761,10 @@ const editHandler: OpHandler<"automod.edit"> = {
     const liveActions = normalizeLiveActions(rule);
     assertBotPermissions(ctx.me, neededPermissions(op.actions ?? liveActions));
 
-    if (snap.name !== undefined && rule.name !== snap.name) throw new DriftError(`rule was renamed to "${rule.name}" since this was proposed`);
-    if (snap.enabled !== undefined && rule.enabled !== snap.enabled) throw new DriftError(`rule was ${rule.enabled ? "enabled" : "disabled"} since this was proposed`);
-    if (snap.actions !== undefined && !sameJson(liveActions, snap.actions)) throw new DriftError("rule actions changed since this was proposed");
-    if (snap.exemptRoles !== undefined && !sameJson(sortedIds(rule.exemptRoles.keys()), snap.exemptRoles)) throw new DriftError("rule exempt roles changed since this was proposed");
-    if (snap.exemptChannels !== undefined && !sameJson(sortedIds(rule.exemptChannels.keys()), snap.exemptChannels)) throw new DriftError("rule exempt channels changed since this was proposed");
+    const live = ruleState(rule);
+    for (const key of Object.keys(DRIFT_FIELD) as (keyof typeof DRIFT_FIELD)[]) {
+      if (!sameField(key, live, snap)) throw new DriftError(`rule changed since the card was posted (${DRIFT_FIELD[key]})`);
+    }
 
     const edit: AutoModerationRuleEditOptions = {};
     const notes: string[] = [];

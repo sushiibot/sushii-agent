@@ -10,7 +10,7 @@ import {
   type MessageEditOptions,
 } from "discord.js";
 import { permissionLabel } from "./labels.ts";
-import { CARD_TEXT_LIMIT, renderCard, renderDenial, renderDetails, renderSubmitError, type ActionPayload } from "./layout.ts";
+import { CARD_TEXT_LIMIT, cardFits, renderCard, renderDenial, renderDetails, renderSubmitError, type ActionPayload } from "./layout.ts";
 import type { ApprovalStatus, OpResult, PreparedBatch, PreparedOp, StoredApproval } from "./types.ts";
 
 function op(index: number, summary: string, extra: Partial<PreparedOp> = {}): PreparedOp {
@@ -121,6 +121,8 @@ describe("renderCard", () => {
       [approval("failed", { results: [{ index: 0, status: "failed", error: "x" }, { index: 1, status: "skipped", dependsOn: 0 }] }), "-# ❌ Failed · approved by <@22>. Nothing was changed.", 0xda373c],
       [approval("failed", { results: [{ index: 0, status: "applied" }, { index: 1, status: "failed", error: "x" }] }), "-# ⚠️ Partly applied · approved by <@22>. Ask the agent to retry the rest.", 0xe67e22],
       [approval("failed", { results: [{ index: 0, status: "drifted", error: "d" }, { index: 1, status: "skipped", dependsOn: 0 }] }), "-# ❌ Failed · approved by <@22>. Nothing was changed.", 0xe67e22],
+      [approval("partial", { batch: batchOf([op(0, "a")]), results: [{ index: 0, status: "partial", error: "placed wrong", createdId: "9" }] }), "-# ⚠️ Partly applied · approved by <@22>. Ask the agent to retry the rest.", 0xe67e22],
+      [approval("failed", { batch: batchOf([op(0, "a")]), results: [{ index: 0, status: "partial", error: "placed wrong" }] }), "-# ⚠️ Partly applied · approved by <@22>. Ask the agent to retry the rest.", 0xe67e22],
       [approval("rejected"), "-# Rejected by <@22> · nothing changed", 0x80848e],
       [approval("expired"), "-# Expired · nothing changed", 0x80848e],
       [approval("interrupted"), "-# ⚠️ Interrupted while applying. Check the server before asking again.", 0xda373c],
@@ -145,6 +147,8 @@ describe("renderCard", () => {
     expect(texts(renderCard(mixed))[0]).toBe(
       "<@11> wants to change server settings\n\n- ✅ a (id 5)\n- ❌ b: Missing Permissions (50013)\n- ⏭️ c\n- ⚠️ d: changed since this was proposed",
     );
+    const partial = approval("partial", { batch: batchOf([op(0, "a")]), results: [{ index: 0, status: "partial", error: "created <@&9>, not placed" }] });
+    expect(texts(renderCard(partial))[0]).toBe("<@11> wants to change server settings\n\n- ⚠️ a: partly applied: created <@&9>, not placed");
     const clean = approval("applied", { results: [{ index: 0, status: "applied" }, { index: 1, status: "applied" }] });
     expect(texts(renderCard(clean))[0]).toBe("<@11> wants to change server settings\n\n- **Rename <#1>** → x\n- **Lock <#2>**");
   });
@@ -163,7 +167,9 @@ describe("renderCard", () => {
     const shown = lines.filter((l) => l.startsWith("- **Edit")).length;
     expect(last).toBe(`- …and ${200 - shown} more (see Details)`);
     expect(all[1]).toStartWith("-# Needs");
-    expect(buttons(p)).toHaveLength(3);
+    expect(buttons(p).map((b) => b.label)).toEqual(["Reject", "Details"]);
+    expect(cardFits(approval("pending", { batch: batchOf(ops) }))).toBe(false);
+    expect(cardFits(approval("pending"))).toBe(true);
   });
 });
 
@@ -305,6 +311,7 @@ describe("card hardening", () => {
     const warnings = [{ kind: "no_effect" as const, text: "w".repeat(1500) }, { kind: "no_effect" as const, text: "v".repeat(1000) }];
     const [body] = texts(renderCard(approval("pending", { batch: batchOf([op(0, "a")], { warnings }) })));
     expect(body.split("\n").slice(1, 3)).toEqual([`⚠️ ${"w".repeat(1500)}`, "⚠️ …and 1 more warning"]);
+    expect(cardFits(approval("pending", { batch: batchOf([op(0, "a")], { warnings }) }))).toBe(false);
   });
 });
 

@@ -117,6 +117,18 @@ describe("DiscordServerActionsHost.submit", () => {
     expect(host.discardDraft()).toBe(0);
   });
 
+  test("refuses a batch whose card would hide op lines, without inserting or posting", async () => {
+    const long = (ops: Op[]) => ({ ...batchFor(ops), ops: batchFor(ops).ops.map((p) => ({ ...p, summary: "x".repeat(900) })) });
+    const { host, sent } = setup({ prepare: async (_g, ops) => ({ ok: true, batch: long(ops) }) });
+    host.addOps("draft_channel_changes", [SYNC, EDIT, { kind: "channel.edit", channel: "3002", name: "y" }, { kind: "channel.edit", channel: "3003", name: "z" }, { kind: "channel.edit", channel: "3004", name: "w" }]);
+    const result = await host.submit({ ownerTainted: false });
+    if (!("errors" in result)) throw new Error("expected an error");
+    expect(result.errors[0]).toContain("smaller batches");
+    expect(sent).toEqual([]);
+    expect(db.query("SELECT count(*) AS n FROM pending_approvals WHERE status = 'pending'").get()).toEqual({ n: 0 });
+    expect(host.discardDraft()).toBe(5);
+  });
+
   test("a failed card post takes the row out of pending and keeps the draft", async () => {
     const { host } = setup({ send: async () => Promise.reject(new Error("Missing Access")) });
     host.addOps("draft_channel_changes", [SYNC]);

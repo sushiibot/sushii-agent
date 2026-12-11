@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from "bun:test";
 import { ChannelType, Collection, OverwriteType, PermissionFlagsBits as P, PermissionsBitField, Routes } from "discord.js";
 import type { Op } from "../../../../core/tools/serverActions/ops.ts";
-import { DriftError, type ApplyContext, type OpHandler, type PrepareContext, type PreparedOp, type RefInfo } from "../types.ts";
+import { DriftError, PartialError, type ApplyContext, type OpHandler, type PrepareContext, type PreparedOp, type RefInfo } from "../types.ts";
 import { buildPositionsBody, channelHandlers } from "./channels.ts";
 
 const GUILD = "100";
@@ -324,6 +324,23 @@ describe("channel.lock", () => {
     expect(s.rest.delete).toHaveBeenCalledWith(Routes.channelPermission("10", GUILD), { reason: "REASON" });
   });
 
+  test("a failure after an earlier overwrite write is partial; a first-write failure is not", async () => {
+    const s = setup([chan("10", "general")]);
+    const prepared = await prepareOk(s.pctx, { kind: "channel.lock", channel: "10", allowRoles: [STAFF] });
+    let calls = 0;
+    s.rest.put.mockImplementation(async () => {
+      if (++calls === 2) throw new Error("Missing Permissions");
+    });
+    await expect(handler("channel.lock").apply(s.actx, prepared)).rejects.toBeInstanceOf(PartialError);
+
+    s.rest.put.mockImplementation(async () => {
+      throw new Error("Missing Permissions");
+    });
+    const err = await handler("channel.lock").apply(s.actx, prepared).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(PartialError);
+  });
+
   test("unlock with allowRoles is rejected", async () => {
     const { pctx } = setup([chan("10", "general")]);
     expect(await prepareErr(pctx, { kind: "channel.lock", channel: "10", unlock: true, allowRoles: [STAFF] })).toContain("allowRoles");
@@ -343,7 +360,7 @@ describe("channel.lock", () => {
 describe("channel.sync", () => {
   function syncSetup() {
     const cat = chan("50", "Staff", { type: ChannelType.GuildCategory, ows: { [GUILD]: { deny: P.ViewChannel }, [STAFF]: { allow: P.ViewChannel } } });
-    const ch = chan("51", "mods", { parentId: "50", permissionsLocked: false, ows: { [GUILD]: { deny: P.ViewChannel }, [MUTED]: { deny: P.SendMessages } } });
+    const ch = chan("51", "mods", { parentId: "50", permissionsLocked: false, ows: { [GUILD]: { deny: P.ViewChannel }, [STAFF]: { deny: P.SendMessages } } });
     return { cat, ch, ...setup([cat, ch]) };
   }
 
@@ -353,7 +370,7 @@ describe("channel.sync", () => {
     expect(prepared.required).toEqual([{ scope: { kind: "channel", channelId: "51" }, permissions: ["ManageChannels", "ManageRoles"] }]);
     expect(new Set(prepared.toggled[0].bits)).toEqual(new Set(["ViewChannel", "SendMessages"]));
     const snap = prepared.snapshot as { channel: object; parent: object };
-    expect(Object.keys(snap.channel).sort()).toEqual([GUILD, MUTED].sort());
+    expect(Object.keys(snap.channel).sort()).toEqual([GUILD, STAFF].sort());
     expect(Object.keys(snap.parent).sort()).toEqual([GUILD, STAFF].sort());
   });
 
@@ -395,8 +412,25 @@ describe("channel.sync", () => {
     expect(await prepareErr(pctx, { kind: "channel.sync", channel: "52" })).toContain("not in a category");
   });
 
+  test("refuses when the channel has overwrite targets the category lacks, at prepare and at apply", async () => {
+    const s = syncSetup();
+    setOws(s.ch, { [GUILD]: { deny: P.ViewChannel }, [MUTED]: { deny: P.SendMessages }, [BOT]: { allow: P.ViewChannel, type: OverwriteType.Member } });
+    const err = await prepareErr(s.pctx, { kind: "channel.sync", channel: "51" });
+    expect(err).toContain("<@&201>");
+    expect(err).toContain("<@900>");
+    expect(err).toContain("overwrite.clear");
+
+    setOws(s.ch, { [GUILD]: { deny: P.ViewChannel } });
+    const prepared = await prepareOk(s.pctx, { kind: "channel.sync", channel: "51" });
+    const snap = prepared.snapshot as { channel: Record<string, unknown> };
+    snap.channel[MUTED] = { type: OverwriteType.Role, allow: "0", deny: String(P.SendMessages) };
+    setOws(s.ch, { [GUILD]: { deny: P.ViewChannel }, [MUTED]: { deny: P.SendMessages } });
+    await expect(handler("channel.sync").apply(s.actx, prepared)).rejects.toThrow(/overwrite\.clear/);
+    expect(s.ch.edit).not.toHaveBeenCalled();
+  });
+
   test("private_to_public when syncing to a public parent", async () => {
-    const cat = chan("50", "Public", { type: ChannelType.GuildCategory });
+    const cat = chan("50", "Public", { type: ChannelType.GuildCategory, ows: { [GUILD]: { allow: P.SendMessages } } });
     const ch = chan("51", "hidden", { parentId: "50", ows: { [GUILD]: { deny: P.ViewChannel } } });
     const { pctx } = setup([cat, ch]);
     const prepared = await prepareOk(pctx, { kind: "channel.sync", channel: "51" });
@@ -442,6 +476,23 @@ describe("channel.clone", () => {
   });
 });
 
+describe("channel.clone settings drift", () => {
+  test("drift when a copied setting changed after prepare", async () => {
+    const src = chan("51", "mods", { topic: "rules here", rateLimitPerUser: 5 });
+    const s = setup([src]);
+    const prepared = await prepareOk(s.pctx, { kind: "channel.clone", source: "51" });
+    src.topic = "something else";
+    await expect(handler("channel.clone").apply(s.actx, prepared)).rejects.toThrow(/settings changed/);
+    src.topic = "rules here";
+    (src as { nsfw?: boolean }).nsfw = true;
+    await expect(handler("channel.clone").apply(s.actx, prepared)).rejects.toBeInstanceOf(DriftError);
+    expect(src.clone).not.toHaveBeenCalled();
+    (src as { nsfw?: boolean }).nsfw = undefined;
+    await handler("channel.clone").apply(s.actx, prepared);
+    expect(src.clone).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("channel.move", () => {
   function moveSetup(extra: { inChannel?: Record<string, bigint> } = {}) {
     const a = chan("50", "Old", { type: ChannelType.GuildCategory, rawPosition: 0 });
@@ -483,6 +534,14 @@ describe("channel.move", () => {
     expect(prepared.toggled).toEqual([{ scope: { kind: "channel", channelId: "51" }, bits: ["ViewChannel"] }]);
   });
 
+  test("syncPermissions refuses to drop overwrites the destination lacks", async () => {
+    const s = moveSetup();
+    setOws(s.ch, { [STAFF]: { allow: P.SendMessages } });
+    expect(await prepareErr(s.pctx, { kind: "channel.move", channel: "51", parent: "60", syncPermissions: true })).toContain("<@&200>");
+    setOws(s.ch, { [GUILD]: { deny: P.SendMessages } });
+    await prepareOk(s.pctx, { kind: "channel.move", channel: "51", parent: "60", syncPermissions: true });
+  });
+
   test("syncPermissions that would hide the channel from the bot is rejected", async () => {
     const s = moveSetup();
     setOws(s.b, { [GUILD]: { deny: P.ViewChannel } });
@@ -504,6 +563,18 @@ describe("channel.move", () => {
     ]);
     expect(opts.body.filter((e) => "parent_id" in e)).toHaveLength(1);
     expect(s.ch.edit).not.toHaveBeenCalled();
+  });
+
+  test("a sync that fails after a same-category reorder is partial", async () => {
+    const s = moveSetup();
+    const ch = s.cache.get("61")!;
+    setOws(ch, { [GUILD]: { deny: P.ViewChannel } });
+    const prepared = await prepareOk(s.pctx, { kind: "channel.move", channel: "61", after: "62", syncPermissions: true });
+    ch.edit.mockImplementation(async () => {
+      throw new Error("Missing Permissions");
+    });
+    await expect(handler("channel.move").apply(s.actx, prepared)).rejects.toBeInstanceOf(PartialError);
+    expect(s.rest.patch).toHaveBeenCalledTimes(1);
   });
 
   test("a reorder within the same category sends no parent_id", async () => {
@@ -604,6 +675,16 @@ describe("channel.edit", () => {
     expect(prepared.detail).toEqual([{ kind: "text", text: "Name: #general → #lobby" }]);
     await handler("channel.edit").apply(s.actx, prepared);
     expect(ch.edit).toHaveBeenCalledWith({ reason: "REASON", name: "lobby" });
+  });
+
+  test("apply sends only fields that differ from the live value", async () => {
+    const ch = chan("10", "general", { rateLimitPerUser: 0 });
+    (ch as { nsfw?: boolean }).nsfw = true;
+    const s = setup([ch]);
+    const prepared = await prepareOk(s.pctx, { kind: "channel.edit", channel: "10", nsfw: true, slowmodeSeconds: 30 });
+    expect(prepared.summary).toBe("**Edit <#10>**: slowmode");
+    await handler("channel.edit").apply(s.actx, prepared);
+    expect(ch.edit).toHaveBeenCalledWith({ reason: "REASON", rateLimitPerUser: 30 });
   });
 
   test("drift when a touched field changed", async () => {

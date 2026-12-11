@@ -1,7 +1,7 @@
 import type { Guild, GuildMember } from "discord.js";
 import { isRef, REF_ENTITY_BY_KIND, REF_PREFIX } from "../../../core/tools/serverActions/ops.ts";
 import { HANDLERS, handlerFor } from "./handlers/index.ts";
-import { DriftError, SkippedError, type ApplyContext, type OpHandler, type OpResult, type PreparedBatch } from "./types.ts";
+import { DriftError, PartialError, SkippedError, type ApplyContext, type OpHandler, type OpResult, type PreparedBatch } from "./types.ts";
 
 const MAX_ERROR_CHARS = 300;
 
@@ -78,6 +78,10 @@ export async function applyBatch(guild: Guild, batch: PreparedBatch, reason: str
       } catch (err) {
         if (err instanceof SkippedError) result = { index: prepared.index, status: "skipped", dependsOn: err.dependsOnIndex };
         else if (err instanceof DriftError) result = { index: prepared.index, status: "drifted", error: shortError(err) };
+        else if (err instanceof PartialError) {
+          result = { index: prepared.index, status: "partial", error: shortError(err) };
+          if (err.createdId) result.createdId = err.createdId;
+        }
         else result = { index: prepared.index, status: "failed", error: shortError(err) };
       }
     }

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Collection, PermissionFlagsBits, PermissionsBitField, Routes, type Guild, type GuildMember } from "discord.js";
-import type { Op, PermissionFlag } from "../../../../core/tools/serverActions/ops.ts";
-import { DriftError, type ApplyContext, type PrepareContext, type PreparedOp, type RefInfo } from "../types.ts";
-import { placeRole, positionsBody, roleHandlers, sortRoles } from "./roles.ts";
+import type { Op, PermissionFlag, RoleEditOp } from "../../../../core/tools/serverActions/ops.ts";
+import { DriftError, PartialError, type ApplyContext, type PrepareContext, type PreparedOp, type RefInfo } from "../types.ts";
+import { placeRole, positionsBody, ROLE_LOCKOUT_ERROR, roleEditLockoutError, roleHandlers, sortRoles } from "./roles.ts";
 
 const GUILD = "100";
 const MEMBER = "201";
@@ -703,16 +703,51 @@ describe("role edge cases", () => {
     expect(s.order()).toEqual([GUILD, "300", MEMBER, MOD, "999", ADMIN, BOT_ROLE, OWNER]);
   });
 
-  test("create: a placement failure fails the op and names the created role", async () => {
+  test("create: a placement failure is partial and carries the created role", async () => {
     const s = setup();
     s.guild.client.rest.patch = async () => {
       throw new Error("boom");
     };
     const p = await prepare(s.prepareCtx, { kind: "role.create", name: "x", above: MOD });
     const err = await handler("role.create").apply(s.applyCtx, p).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(Error);
-    expect(err).not.toBeInstanceOf(DriftError);
+    expect(err).toBeInstanceOf(PartialError);
+    expect((err as PartialError).createdId).toBe("999");
     expect((err as Error).message).toBe(`created <@&999> but couldn't place it above <@&${MOD}>: boom`);
+  });
+
+  test("role edits that together strip the bot's Manage Roles are rejected", () => {
+    const s = setup({
+      roles: [
+        role(GUILD, 0, { name: "@everyone" }),
+        role(MEMBER, 1, { perms: ["ManageRoles"] }),
+        role(MOD, 2, { perms: ["ManageRoles", "KickMembers"] }),
+        role(BOT_ROLE, 4, { perms: ["Administrator"] }),
+      ],
+      botRoles: [MEMBER, MOD, BOT_ROLE],
+    });
+    Object.assign(s.me, { id: "bot" });
+    const lookup = { get: (id: string) => s.server.get(id) };
+    const g = s.guild as unknown as Guild;
+    const m = s.me as unknown as GuildMember;
+    const dropMember: RoleEditOp = { kind: "role.edit", role: MEMBER, permissionsRemove: ["ManageRoles"] };
+    const dropMod: RoleEditOp = { kind: "role.edit", role: MOD, permissionsRemove: ["ManageRoles"] };
+    const dropAdmin: RoleEditOp = { kind: "role.edit", role: BOT_ROLE, permissionsRemove: ["Administrator"] };
+    expect(roleEditLockoutError(g, m, lookup, [dropMember, dropMod])).toBeNull();
+    expect(roleEditLockoutError(g, m, lookup, [dropAdmin])).toBeNull();
+    expect(roleEditLockoutError(g, m, lookup, [dropMember, dropMod, dropAdmin])).toBe(ROLE_LOCKOUT_ERROR);
+    const grantBot: RoleEditOp = { kind: "role.edit", role: BOT_ROLE, permissionsAdd: ["ManageRoles"] };
+    expect(roleEditLockoutError(g, m, lookup, [grantBot, dropMember, dropMod, dropAdmin])).toBeNull();
+    expect(roleEditLockoutError(g, m, lookup, [dropMember, dropMod, dropAdmin, grantBot])).toBe(ROLE_LOCKOUT_ERROR);
+    (s.guild as { ownerId?: string }).ownerId = "bot";
+    expect(roleEditLockoutError(g, m, lookup, [dropMember, dropMod, dropAdmin])).toBeNull();
+  });
+
+  test("apply refuses an edit that would strip the bot's last Manage Roles source", async () => {
+    const s = setup({ roles: [role(GUILD, 0, { name: "@everyone" }), role(MOD, 2, { perms: ["ManageRoles"] }), role(BOT_ROLE, 4)], botRoles: [MOD, BOT_ROLE] });
+    Object.assign(s.me, { id: "bot" });
+    const p = await prepare(s.prepareCtx, { kind: "role.edit", role: MOD, permissionsRemove: ["ManageRoles"] });
+    await expect(handler("role.edit").apply(s.applyCtx, p)).rejects.toThrow("ability to manage roles");
+    expect(s.edits).toHaveLength(0);
   });
 
   test("edit with nothing to change makes no API call", async () => {
