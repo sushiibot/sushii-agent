@@ -40,11 +40,8 @@ export function buildUserNote(novel: AuthorRef[]): string {
 
 /** The surface owns the full user-turn framing (the `[Message from ...]` wrapper, reply context, and
  *  the auto-mod query shape) and passes it as `InboundMessage.text`; the core relays it verbatim.
- *  This resumption framing is the one exception — a button click carries only a neutral choice/
- *  decision, so the core frames it. Ports the old `[Selected: "${choice}"]` (bot.ts). */
+ *  This resumption framing is the one exception — a button click carries only a neutral choice,
+ *  so the core frames it. Ports the old `[Selected: "${choice}"]` (bot.ts). */
 export function formatResumptionAsUserTurn(resumption: TurnResumption): string {
-  if (resumption.kind === "question-answer") return `[Selected: "${resumption.choice}"]`;
-  // approval resume: the surface supplies the exact post-apply system message when the approval
-  // path is wired (U4-cutover phase 2b); this neutral fallback is unused until then.
-  return resumption.systemMessage ?? `[System: Moderator ${resumption.decision === "approved" ? "approved" : "rejected"} the request.]`;
+  return `[Selected: "${resumption.choice}"]`;
 }

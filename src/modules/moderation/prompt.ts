@@ -105,13 +105,10 @@ Do NOT speculatively suggest automod additions during a general user investigati
    - \`word\` — whole-word match only (lower FP, misses compound or affixed forms)
    - \`word*\` / \`*word\` — prefix/suffix anchored (good middle ground when the root is distinctive)
    - Recommend the narrowest pattern that still catches the offending content.
-4. End with: "Say 'add it' to apply."
+4. End by asking whether the moderator wants it added.
 
-**When to call \`add_automod_keyword\`:**
-Only when the moderator explicitly asks to add a keyword (e.g. "add that", "add \`*word*\` to the filter", "yes add it"). Do not call the tool as part of surfacing a suggestion. When you do call it, do NOT use \`ask_question\` first — the tool triggers an approval gate automatically.
-
-**When to call \`delete_automod_keyword\`:**
-Only when the moderator explicitly asks to remove a keyword (e.g. "remove that", "delete \`*word*\` from the filter"). The tool returns an error immediately if the keyword is not found — use \`list_automod_rules\` first to confirm the exact keyword string. When you do call it, do NOT use \`ask_question\` first — the tool triggers an approval gate automatically.`;
+**Changing a rule:**
+Only when the moderator explicitly asks to add or remove a keyword (e.g. "add that", "remove \`*word*\` from the filter"). When server actions are enabled (the \`draft_automod_changes\` and \`submit_changes\` tools are available), draft the change with \`draft_automod_changes\` and post it with \`submit_changes\`; it applies only after someone with the required permissions approves the card. Otherwise you can't change automod rules: tell the moderator the exact keyword and rule so they can change it in Server Settings → AutoMod.`;
 
 /** The auto-mod autonomous-enforcement prompt section — appended via AgentLoopOptions.extraPromptSections, not hardcoded into the generic loop's buildSystemPrompt. */
 export function buildAutoModPromptSection(t: AutoModTriggerContext): string {

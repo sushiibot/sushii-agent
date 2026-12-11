@@ -14,6 +14,14 @@ export function purgeScreening(db: Database, now = Date.now(), maxAgeMs = CONTEN
   return db.run("DELETE FROM screening_verdicts WHERE created_at <= ?", [now - maxAgeMs]).changes;
 }
 
+/** Decided approvals age from their decision; expired ones were never decided, so from their expiry. */
+export function purgeApprovals(db: Database, now = Date.now(), maxAgeMs = CONTENT_RETENTION_MS): number {
+  return db.run(
+    "DELETE FROM pending_approvals WHERE status NOT IN ('pending', 'applying') AND COALESCE(decided_at, expires_at) <= ?",
+    [now - maxAgeMs],
+  ).changes;
+}
+
 /** Creation time is intentional: editing or continuing a record must not renew its lifetime. */
 export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = CLEANUP_RETENTION_MS): void {
   db.transaction(() => {
@@ -22,5 +30,6 @@ export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = 
     db.run("UPDATE screening_verdicts SET judged = NULL WHERE flagged = 0 AND judged IS NOT NULL");
     db.run("DELETE FROM conversations WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM pending_questions WHERE created_at <= ?", [now - DAY_MS]);
+    purgeApprovals(db, now, maxAgeMs);
   })();
 }

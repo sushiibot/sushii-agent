@@ -5,6 +5,7 @@
 // pins the shape each tool entry is written against.
 //
 // All types are neutral (strings, numbers, plain objects) — no discord.js in signatures.
+import type { AddOpsResult, DraftTool } from "./serverActions/schema.ts";
 
 // Inlined rather than imported from src/tools/listAutomodRules.ts — that file pulls in
 // discord-api-types transitively, which would leak a discord.js-adjacent import into core.
@@ -98,15 +99,6 @@ export interface DiscordAutomodRuleInfo {
   exemptChannelIds: string[];
 }
 
-export interface DiscordPendingAutomodEdit {
-  ruleId: string;
-  ruleName: string;
-  keyword: string;
-  newKeywordFilter: string[];
-  regexPatterns: string[];
-  allowList: string[];
-}
-
 export interface DiscordTimeoutResult {
   userId: string;
   durationMs: number;
@@ -149,7 +141,154 @@ export interface DiscordImageSource {
   messageId: string;
 }
 
+export interface ServerRoleRef {
+  id: string;
+  name: string;
+  position: number;
+}
+
+export interface ServerChannelConfig {
+  id: string;
+  name: string;
+  type: string;
+  parentId: string | null;
+  parentName?: string;
+  position: number;
+  isPrivate: boolean;
+  /** Whether overwrites match the parent category's; null when the channel has no parent. */
+  permissionsLocked: boolean | null;
+  overwriteCount: number;
+  topic?: string | null;
+  slowmodeSeconds?: number;
+  nsfw?: boolean;
+  bitrate?: number;
+  userLimit?: number;
+  defaultAutoArchiveMinutes?: number | null;
+  defaultThreadSlowmodeSeconds?: number | null;
+  forumTags?: { id: string; name: string; emoji?: string; moderated: boolean }[];
+}
+
+export interface ServerChannelTreeEntry {
+  id: string;
+  name: string;
+  type: string;
+  parentId: string | null;
+  position: number;
+  isPrivate: boolean;
+  /** Overwrites match the parent category's; null for categories and top-level channels. */
+  synced: boolean | null;
+}
+
+export interface ServerRoleDetail {
+  id: string;
+  name: string;
+  position: number;
+  isEveryone: boolean;
+  colors: { primary: number; secondary: number | null; tertiary: number | null };
+  hoist: boolean;
+  mentionable: boolean;
+  managed: boolean;
+  unicodeEmoji: string | null;
+  permissions: string[];
+}
+
+export interface ServerOverwriteInfo {
+  type: "role" | "member";
+  id: string;
+  name?: string;
+  allow: string[];
+  deny: string[];
+}
+
+export interface ServerChannelPermissions {
+  channelId: string;
+  channelName: string;
+  parentId: string | null;
+  permissionsLocked: boolean | null;
+  overwrites: ServerOverwriteInfo[];
+  /** What @everyone can do in this channel after overwrites. */
+  everyoneEffective: string[];
+}
+
+export interface ServerMemberPermissions {
+  userId: string;
+  username: string;
+  /** "guild", or the channel id the permissions were computed in. */
+  scope: string;
+  permissions: string[];
+  isOwner: boolean;
+  isAdmin: boolean;
+  highestRole: ServerRoleRef;
+  timedOutUntil: number | null;
+}
+
+/** Values use the same strings `server.edit` accepts. */
+export interface ServerSettingsInfo {
+  verificationLevel: string;
+  explicitContentFilter: string;
+  defaultNotifications: string;
+  systemChannelId: string | null;
+  systemChannelSuppress: string[];
+  rulesChannelId: string | null;
+  publicUpdatesChannelId: string | null;
+  safetyAlertsChannelId: string | null;
+  afkChannelId: string | null;
+  afkTimeoutSeconds: number;
+  mfaLevel: "none" | "elevated";
+  features: string[];
+}
+
+/** Trigger and action names use the same strings `automod.create` accepts. */
+export interface ServerAutomodRuleDetail {
+  id: string;
+  name: string;
+  trigger: string;
+  enabled: boolean;
+  creatorId: string;
+  keywords: string[];
+  regex: string[];
+  allow: string[];
+  presets: string[];
+  mentionLimit: number | null;
+  mentionRaidProtection: boolean | null;
+  actions: AutomodActionInfo[];
+  exemptRoleIds: string[];
+  exemptChannelIds: string[];
+}
+
+export interface ServerBotPermissions {
+  userId: string;
+  permissions: string[];
+  isAdmin: boolean;
+  highestRole: ServerRoleRef;
+}
+
+export interface PendingApprovalInfo {
+  id: string;
+  requesterId: string;
+  lines: string[];
+  expiresAt: number;
+}
+
 declare module "../contracts.ts" {
+  interface ServerActionsHost {
+    /** Synchronous: parallel draft calls in one step must land in call order. */
+    addOps(tool: DraftTool, ops: unknown[]): AddOpsResult;
+    discardDraft(): number;
+    submit(args: { ownerTainted: boolean }): Promise<{ approvalId: string; lines: string[] } | { errors: string[] }>;
+    listPending(): Promise<PendingApprovalInfo[]>;
+    getChannelConfig(channelId: string): Promise<ServerChannelConfig | { error: string }>;
+    getChannelTree(): Promise<ServerChannelTreeEntry[] | { error: string }>;
+    /** One role, or every role (including @everyone) highest first when omitted. */
+    getRoleDetails(roleId?: string): Promise<ServerRoleDetail[] | { error: string }>;
+    getChannelPermissions(channelId: string): Promise<ServerChannelPermissions | { error: string }>;
+    getMemberPermissions(args: { userId: string; channelId?: string }): Promise<ServerMemberPermissions | { error: string }>;
+    getServerSettings(): Promise<ServerSettingsInfo | { error: string }>;
+    /** One rule, or every rule when omitted. */
+    getAutomodRules(ruleId?: string): Promise<ServerAutomodRuleDetail[] | { error: string }>;
+    getBotPermissions(): Promise<ServerBotPermissions | { error: string }>;
+  }
+
   interface DiscordToolHost {
     fetchChannelMessages(args: {
       channelId: string;
@@ -185,8 +324,6 @@ declare module "../contracts.ts" {
     }): Promise<DiscordAuditLogEntry[]>;
 
     listAutomodRules(): Promise<DiscordAutomodRuleInfo[] | { error: string }>;
-    addAutomodKeyword(args: { ruleId: string; keyword: string }): Promise<DiscordPendingAutomodEdit | { error: string }>;
-    deleteAutomodKeyword(args: { ruleId: string; keyword: string }): Promise<DiscordPendingAutomodEdit | { error: string }>;
 
     getModerationConfig(): DiscordModerationConfig | null;
 

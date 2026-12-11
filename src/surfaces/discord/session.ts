@@ -22,7 +22,6 @@ import type {
 } from "../../core/contracts.ts";
 import { ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX } from "./buttonIds.ts";
 import { appendFeedbackButtons, buildComponentMessages, buildTextDisplayContainer, ToolProgressTracker } from "./delivery.ts";
-import { buildApprovalContainer } from "./approvals.ts";
 import { renderFooter } from "./footer.ts";
 import { DiscordPlatformRenderer } from "./render.ts";
 
@@ -123,25 +122,19 @@ export class DiscordSurfaceSession implements SurfaceSession {
   }
 
   async presentInteraction(pending: PendingInteraction): Promise<void> {
-    if (pending.kind === "question") {
-      const { question, choices } = pending.payload;
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        choices.map((label, i) => {
-          const safeLabel = label.length > 80 ? `${label.slice(0, 77)}...` : label;
-          return new ButtonBuilder()
-            .setCustomId(`${ASK_BTN_PREFIX}${this.thread.id}:${i}`)
-            .setLabel(safeLabel)
-            .setStyle(ButtonStyle.Primary);
-        }),
-      );
-      const container = new ContainerBuilder()
-        .addTextDisplayComponents(new TextDisplayBuilder({ content: this.renderer.renderText(question, { spaceId: this.guildId, emojiMap: this.emojiMap }) }))
-        .addActionRowComponents(row);
-      await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
-      return;
-    }
-
-    const container = buildApprovalContainer(this.thread.id, pending.payload);
+    const { question, choices } = pending.payload;
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      choices.map((label, i) => {
+        const safeLabel = label.length > 80 ? `${label.slice(0, 77)}...` : label;
+        return new ButtonBuilder()
+          .setCustomId(`${ASK_BTN_PREFIX}${this.thread.id}:${i}`)
+          .setLabel(safeLabel)
+          .setStyle(ButtonStyle.Primary);
+      }),
+    );
+    const container = new ContainerBuilder()
+      .addTextDisplayComponents(new TextDisplayBuilder({ content: this.renderer.renderText(question, { spaceId: this.guildId, emojiMap: this.emojiMap }) }))
+      .addActionRowComponents(row);
     await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
   }
 

@@ -166,32 +166,10 @@ export interface AskQuestion {
   authorizedResponder: AuthorRef;
 }
 
-/** Discord-specific payload the surface needs to render + apply an approved change. */
-export type PlatformApproval = {
-  surface: "discord";
-  ruleId?: string;
-  ruleName?: string;
-  keyword?: string;
-  /** The rule's keyword_filter AFTER the change (post-add or post-remove) — lets the surface render
-   *  the counts + alphabetical neighbor diff at approval time. The apply path re-fetches live. */
-  keywordFilterAfter?: string[];
-};
-
-export interface ApprovalRequest {
-  action: "automod-keyword-add" | "automod-keyword-delete";
-  summary: string;
-  authorizedResponder: AuthorRef;
-  platform: PlatformApproval;
-}
-
-export type PendingInteraction =
-  | { kind: "question"; payload: AskQuestion }
-  | { kind: "approval"; payload: ApprovalRequest };
+export type PendingInteraction = { kind: "question"; payload: AskQuestion };
 
 /** Neutral resumption payload for a paused turn. */
-export type TurnResumption =
-  | { kind: "question-answer"; choice: string; by: AuthorRef }
-  | { kind: "approval"; decision: "approved" | "rejected"; by: AuthorRef; systemMessage?: string };
+export type TurnResumption = { kind: "question-answer"; choice: string; by: AuthorRef };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // §6 Surface extension tiers (C9): capabilities (required) · interceptors · hooks (observational)
@@ -381,6 +359,7 @@ export interface DiscordToolHost {}
 export interface MessageCacheHost {}
 export interface SushiMcpHost {}
 export interface FsHost {}
+export interface ServerActionsHost {}
 
 export interface ToolHosts {
   discord?: DiscordToolHost;
@@ -389,6 +368,7 @@ export interface ToolHosts {
   /** A read-only, root-scoped filesystem the agent can browse (list/search/read). Provided per space
    *  when there's reference material to expose — currently the wiki-sync knowledge base. */
   fs?: FsHost;
+  serverActions?: ServerActionsHost;
 }
 
 export interface ToolResult {
@@ -523,10 +503,13 @@ export interface AgentCore {
   /** Primary entry. The core decides queue-or-run internally; delivery happens through `session`,
    *  the returned result is for the surface's own lifecycle/persistence decisions (no second render). */
   handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult>;
-  /** Resume a turn paused on ask_question / approval. */
+  /** Resume a turn paused on ask_question. */
   resume(conversation: ConversationRef, resumption: TurnResumption, session: SurfaceSession): Promise<AgentTurnResult>;
   /** Cooperative cancel; only the triggering author may stop a turn. */
   cancel(conversation: ConversationRef, byAuthor: AuthorRef): CancelOutcome;
+  /** Append `[System: <text>]` as a user message to the conversation's history. If a turn is active
+   *  the note is held and written with that turn's save, so the turn can't overwrite it. */
+  appendSystemNote(conversation: ConversationRef, text: string): void;
 }
 
 /** Provider-neutral language model handle; U1 binds the concrete AI-SDK provider. */

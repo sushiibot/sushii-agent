@@ -18,6 +18,7 @@ function fakeCore(inbounds: { inbound: InboundMessage; session: SurfaceSession }
       return { status: "completed", reply };
     },
     async resume() { return { status: "error", message: "n/a" }; },
+    appendSystemNote() {},
     cancel() { return { status: "no-active-turn" }; },
   };
 }
@@ -149,6 +150,7 @@ describe("startSlackAgentLoop", () => {
     const core: AgentCore = {
       async handleInbound(): Promise<AgentTurnResult> { return { status: "error", message: "boom" }; },
       async resume() { return { status: "error", message: "n/a" }; },
+      appendSystemNote() {},
       cancel() { return { status: "no-active-turn" }; },
     };
     startSlackAgentLoop(h.app, deps(core, fakeClient(rec)));

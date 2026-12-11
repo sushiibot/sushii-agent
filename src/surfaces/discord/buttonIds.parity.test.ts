@@ -1,21 +1,15 @@
 // Parity tests: the NEW buttonIds constants must match the golden literal values
 // pinned in characterization/buttonIds.characterization.test.ts.
 import { describe, expect, test } from "bun:test";
-import {
-  ASK_BTN_PREFIX,
-  AUTOMOD_BTN_PREFIX,
-  AUTOMOD_DEL_BTN_PREFIX,
-  FEEDBACK_BTN_PREFIX,
-  STOP_BTN_PREFIX,
-} from "./buttonIds.ts";
+import { ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX, STOP_BTN_PREFIX } from "./buttonIds.ts";
+import { SA_BTN_PREFIX } from "./actions/types.ts";
 
 describe("button customId prefix constants", () => {
   test("prefixes", () => {
     expect(STOP_BTN_PREFIX).toBe("stop:");
     expect(ASK_BTN_PREFIX).toBe("agq:");
     expect(FEEDBACK_BTN_PREFIX).toBe("fb:");
-    expect(AUTOMOD_BTN_PREFIX).toBe("amka:");
-    expect(AUTOMOD_DEL_BTN_PREFIX).toBe("amkd:");
+    expect(SA_BTN_PREFIX).toBe("sa:");
   });
 });
 
@@ -36,13 +30,10 @@ describe("composed customId golden values", () => {
     expect(`${FEEDBACK_BTN_PREFIX}${threadId}:down`).toBe("fb:999999999999999999:down");
   });
 
-  test("automod keyword-add approval buttons: amka:{threadId}:{approve|reject}", () => {
-    expect(`${AUTOMOD_BTN_PREFIX}${threadId}:approve`).toBe("amka:999999999999999999:approve");
-    expect(`${AUTOMOD_BTN_PREFIX}${threadId}:reject`).toBe("amka:999999999999999999:reject");
-  });
-
-  test("automod keyword-delete approval buttons: amkd:{threadId}:{approve|reject}", () => {
-    expect(`${AUTOMOD_DEL_BTN_PREFIX}${threadId}:approve`).toBe("amkd:999999999999999999:approve");
-    expect(`${AUTOMOD_DEL_BTN_PREFIX}${threadId}:reject`).toBe("amkd:999999999999999999:reject");
+  test("server-actions approval buttons: sa:{approvalId}:{approve|reject|details}", () => {
+    const approvalId = "abc123defg";
+    expect(`${SA_BTN_PREFIX}${approvalId}:approve`).toBe("sa:abc123defg:approve");
+    expect(`${SA_BTN_PREFIX}${approvalId}:reject`).toBe("sa:abc123defg:reject");
+    expect(`${SA_BTN_PREFIX}${approvalId}:details`).toBe("sa:abc123defg:details");
   });
 });

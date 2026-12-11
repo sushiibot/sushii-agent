@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { SurfaceCapabilities, SurfaceSession, ToolHosts } from "../contracts.ts";
+import type { SurfaceCapabilities, SurfaceSession, ToolEntry, ToolHosts } from "../contracts.ts";
 import { config } from "../../config.ts";
 import type { PrincipalConfig } from "../../orchestration/principals.ts";
 import type { TeamConfig } from "../../orchestration/teams.ts";
@@ -154,8 +154,6 @@ describe("CoreToolRegistry", () => {
       .resolve(fakeSession({ discord: {} as never }), { ...SPACE, moderationOn: false })
       .map((e) => e.name);
     expect(names).not.toContain("list_automod_rules");
-    expect(names).not.toContain("add_automod_keyword");
-    expect(names).not.toContain("delete_automod_keyword");
     expect(names).not.toContain("search_audit_log");
     // non-moderation discord tools stay available — the entry gate/chat access is independent.
     expect(names).toContain("get_guild_info");
@@ -166,8 +164,6 @@ describe("CoreToolRegistry", () => {
       .resolve(fakeSession({ discord: {} as never }), { ...SPACE, moderationOn: true })
       .map((e) => e.name);
     expect(names).toContain("list_automod_rules");
-    expect(names).toContain("add_automod_keyword");
-    expect(names).toContain("delete_automod_keyword");
     expect(names).toContain("search_audit_log");
   });
 
@@ -175,8 +171,8 @@ describe("CoreToolRegistry", () => {
     const names = registry()
       .resolve(fakeSession({ discord: {} as never }), { ...SPACE, autoMod: true })
       .map((e) => e.name);
-    expect(names).toContain("add_automod_keyword");
-    expect(names).toContain("delete_automod_keyword");
+    expect(names).toContain("list_automod_rules");
+    expect(names).toContain("search_audit_log");
   });
 });
 
@@ -279,5 +275,38 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
         .map((e) => e.name);
       expect(names).toContain("team_config");
     });
+  });
+});
+
+describe("serverActions host gate", () => {
+  const SERVER_ACTION_TOOLS = [
+    "get_channel_config", "get_channel_tree", "get_role_details", "get_channel_permissions", "get_member_permissions",
+    "get_server_settings", "get_automod_rule", "get_bot_permissions", "list_pending_approvals",
+    "draft_channel_changes", "draft_permission_changes", "draft_role_changes", "draft_automod_changes", "draft_server_settings",
+    "submit_changes", "discard_draft",
+  ];
+  const names = (hosts: ToolHosts, autoMod: boolean) =>
+    registry()
+      .resolve(fakeSession(hosts), { ...SPACE, autoMod })
+      .map((e) => e.name);
+
+  test("registered in ALL_TOOL_ENTRIES", () => {
+    const all = ALL_TOOL_ENTRIES.map((e) => e.name);
+    for (const name of SERVER_ACTION_TOOLS) expect(all).toContain(name);
+  });
+
+  test("included in a conversational turn when the host is present", () => {
+    const resolved = names({ discord: {} as never, serverActions: {} as never }, false);
+    for (const name of SERVER_ACTION_TOOLS) expect(resolved).toContain(name);
+  });
+
+  test("excluded from an auto-mod turn even with the host present", () => {
+    const resolved = names({ discord: {} as never, serverActions: {} as never }, true);
+    for (const name of SERVER_ACTION_TOOLS) expect(resolved).not.toContain(name);
+  });
+
+  test("excluded when the host is absent", () => {
+    const resolved = names({ discord: {} as never }, false);
+    for (const name of SERVER_ACTION_TOOLS) expect(resolved).not.toContain(name);
   });
 });

@@ -4,6 +4,7 @@ import {
   MessageFlags,
   type ButtonInteraction,
   type Client,
+  type Interaction,
   type Message,
   type ModalSubmitInteraction,
   type ThreadChannel,
@@ -14,7 +15,7 @@ import { conversationKey } from "../../core/contracts.ts";
 import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
 import { DiscordSpaceMemoryStore } from "../../core/stores/memoryStore.ts";
 import { config, buildEmojiMap } from "../../config.ts";
-import { autoModGateOpen, chatEntryGateOpen } from "../../guildConfig.ts";
+import { autoModGateOpen, chatEntryGateOpen, serverActionsEnabled } from "../../guildConfig.ts";
 import { getLogger } from "../../logger.ts";
 import { secrets } from "../../secrets.ts";
 import { getDb } from "../../db/index.ts";
@@ -32,14 +33,24 @@ import { wikiFor } from "../../modules/wiki-sync/sources.ts";
 import { DiscordHost } from "./hosts/discordHost.ts";
 import { DiscordMessageCacheHost } from "./hosts/messageCacheHost.ts";
 import { SushiMcpHost } from "./hosts/sushiMcpHost.ts";
+import { DiscordServerActionsHost, type ApprovalThread } from "./hosts/serverActionsHost.ts";
 import { DiscordSurfaceSession } from "./session.ts";
 import { attachDiscordMessage, registerDiscordHooks } from "./hooks.ts";
 import { ToolProgressTracker, buildTextDisplayContainer } from "./delivery.ts";
 import { renderDiscordText } from "./render.ts";
 import { handleFeedbackButton, handleFeedbackModal } from "./feedback.ts";
-import { SCAN_QUERY, applyAutomodDecision } from "./approvals.ts";
+import { SCAN_QUERY } from "./scanQuery.ts";
 import { buildTriggerText, mentionsBot } from "./inbound.ts";
-import { STOP_BTN_PREFIX, ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX, FEEDBACK_MODAL_PREFIX, AUTOMOD_BTN_PREFIX, AUTOMOD_DEL_BTN_PREFIX } from "./buttonIds.ts";
+import { STOP_BTN_PREFIX, ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX, FEEDBACK_MODAL_PREFIX } from "./buttonIds.ts";
+import { SA_BTN_PREFIX } from "./actions/types.ts";
+import {
+  APPROVAL_SWEEP_INTERVAL_MS,
+  announceInterruptedApprovals,
+  defaultServerActionsDeps,
+  handleServerActionsButton,
+  markInterruptedAtStartup,
+  sweepExpiredApprovals,
+} from "./serverActionsButtons.ts";
 import { SCREENING_IGNORE_PREFIX, handleScreeningAuditEntry, handleScreeningAutomod, handleScreeningDeletes, handleScreeningIgnore, screenDiscordMessage } from "./screening.ts";
 
 function behaviorFor(guildId: string): string {
@@ -186,8 +197,23 @@ async function resolveOrCreateThread(message: Message): Promise<{ thread: Thread
   return { thread, isNew: true };
 }
 
-function buildHosts(client: Client<true>, guildId: string): ToolHosts {
+function approvalThread(thread: ThreadChannel): ApprovalThread {
+  return {
+    id: thread.id,
+    send: async (p) => {
+      const sent = await thread.send({ components: p.components, flags: p.flags, allowedMentions: p.allowedMentions, files: p.files });
+      return { id: sent.id, delete: () => sent.delete() };
+    },
+  };
+}
+
+/** `turn` is set only for a real conversation turn: server actions are never offered to the
+ *  background scan or the auto-mod driver. */
+function buildHosts(client: Client<true>, guildId: string, turn?: { thread: ThreadChannel; requester: { id: string; username: string } }): ToolHosts {
   const guildConfig = config.guildConfig[guildId];
+  const serverActions = turn && serverActionsEnabled(SURFACE, guildId)
+    ? new DiscordServerActionsHost(client, guildId, approvalThread(turn.thread), turn.requester)
+    : undefined;
   const mcp = config.sushiiMcpUrl && secrets.SUSHII_MCP_TOKEN ? new SushiMcpHost(config.sushiiMcpUrl, secrets.SUSHII_MCP_TOKEN, guildId) : undefined;
   // The read/search/list_files tools are host-gated on `fs`: expose them only for a guild whose
   // team wiki this space reads, rooted at it.
@@ -198,7 +224,12 @@ function buildHosts(client: Client<true>, guildId: string): ToolHosts {
     messageCache: new DiscordMessageCacheHost(getDb(), guildId, client),
     mcp,
     fs,
+    serverActions,
   };
+}
+
+function dropUnsubmittedDraft(hosts: ToolHosts): void {
+  if (hosts.serverActions instanceof DiscordServerActionsHost) hosts.serverActions.dropUnsubmitted();
 }
 
 // ── Surface wiring ────────────────────────────────────────────────────────────
@@ -214,16 +245,6 @@ export interface DiscordSurfaceDeps {
   makeWikiSourceContext: MakeWikiSourceContext;
 }
 
-/** A paused automod approval, recovered when the amka:/amkd: button is clicked. In-memory only,
- *  matching the pre-cutover behavior (approvals did not survive a restart). */
-interface PendingApproval {
-  action: "automod-keyword-add" | "automod-keyword-delete";
-  ruleId: string;
-  ruleName: string;
-  keyword: string;
-  triggeredByUserId: string;
-}
-
 export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   const { client, core, store, memory, hookBus, makeWikiSourceContext } = deps;
   // One ToolProgressTracker per active conversation. The onToolsDispatched hook and the session
@@ -236,7 +257,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   // In-flight scans, so mentions arriving during a scan await the same one (and get its context)
   // instead of racing ahead with empty awareness.
   const scanningGuilds = new Map<string, Promise<void>>();
-  const pendingApprovals = new Map<string, PendingApproval>();
+  const serverActionsDeps = defaultServerActionsDeps(client, core);
+  const interruptedApprovals = markInterruptedAtStartup(serverActionsDeps);
+  // BaseClient captures listener rejections and re-emits them as 'error', which crashes without a listener.
+  client.on(Events.Error, (err) => logger.error({ err }, "discord client error"));
   if (!config.discordMessageContent) {
     logger.info(
       { disabled: ["message cache (non-mention)", "message edits", "wiki-sync discord sources", "server auto-scan", "screening", "auto-mod trigger", "thread context"] },
@@ -252,24 +276,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     getToolTracker: (conversation) => trackers.get(conversationKey(conversation)),
   });
 
-  async function persistPending(conversation: ConversationRef, res: Awaited<ReturnType<AgentCore["handleInbound"]>>, thread: ThreadChannel): Promise<void> {
+  async function persistPending(conversation: ConversationRef, res: Awaited<ReturnType<AgentCore["handleInbound"]>>): Promise<void> {
     if (res.status !== "paused") return;
-    if (res.pending.kind === "question") {
-      const { question, choices, authorizedResponder } = res.pending.payload;
-      savePendingQuestion({ threadId: conversation.conversationId, question, choices, triggeredByUserId: authorizedResponder.userId, createdAt: Date.now() });
-    } else {
-      // The rich approve/reject buttons were already sent by the core via session.presentInteraction;
-      // hold the change details in memory so the amka:/amkd: handler can apply them (parity: this
-      // state did not survive a restart before, and still does not).
-      const p = res.pending.payload;
-      pendingApprovals.set(conversation.conversationId, {
-        action: p.action,
-        ruleId: p.platform.ruleId ?? "",
-        ruleName: p.platform.ruleName ?? "",
-        keyword: p.platform.keyword ?? "",
-        triggeredByUserId: p.authorizedResponder.userId,
-      });
-    }
+    const { question, choices, authorizedResponder } = res.pending.payload;
+    savePendingQuestion({ threadId: conversation.conversationId, question, choices, triggeredByUserId: authorizedResponder.userId, createdAt: Date.now() });
   }
 
   /** Runs one turn/resume through the core and applies the surface-side result policy. The session
@@ -294,7 +304,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         const traceId = span.spanContext().traceId;
         await thread.send(`An error occurred while processing your request.\n-# trace: ${traceId}`).catch(() => {});
       } else if (res.status === "paused") {
-        await persistPending(conversation, res, thread);
+        await persistPending(conversation, res);
       }
       // The core swallows in-turn failures into { status: "error" } (delivery included), so label the
       // span from the returned status rather than assuming success just because run() didn't throw.
@@ -435,12 +445,13 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         }
 
         const tracker = new ToolProgressTracker(thread);
+        const hosts = buildHosts(client, guildId, { thread, requester: { id: message.author.id, username: message.author.username } });
         const session = new DiscordSurfaceSession({
           client,
           thread,
           guildId,
           emojiMap,
-          hosts: buildHosts(client, guildId),
+          hosts,
           toolTracker: tracker,
           channel,
           threadContext: threadContext || undefined,
@@ -459,7 +470,11 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         };
         attachDiscordMessage(inbound, message);
 
-        await runThroughCore(conversation, thread, tracker, span, () => core.handleInbound(inbound, session));
+        try {
+          await runThroughCore(conversation, thread, tracker, span, () => core.handleInbound(inbound, session));
+        } finally {
+          dropUnsubmittedDraft(hosts);
+        }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         span.recordException(err instanceof Error ? err : errMsg);
@@ -580,6 +595,14 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
 
   // ── InteractionCreate ─────────────────────────────────────────────────────────
   client.on(Events.InteractionCreate, async (interaction) => {
+    try {
+      await handleInteraction(interaction);
+    } catch (err) {
+      logger.error({ err, interactionId: interaction.id }, "interaction handler failed");
+    }
+  });
+
+  async function handleInteraction(interaction: Interaction): Promise<void> {
     if (interaction.isModalSubmit() && interaction.customId.startsWith(FEEDBACK_MODAL_PREFIX)) {
       await handleFeedbackModal(interaction as ModalSubmitInteraction, store);
       return;
@@ -603,15 +626,15 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       await handleFeedbackButton(btn);
       return;
     }
-    if (btn.customId.startsWith(AUTOMOD_BTN_PREFIX) || btn.customId.startsWith(AUTOMOD_DEL_BTN_PREFIX)) {
-      await handleApprovalButton(btn);
+    if (btn.customId.startsWith(SA_BTN_PREFIX)) {
+      await handleServerActionsButton(btn, serverActionsDeps);
       return;
     }
     if (btn.customId.startsWith(ASK_BTN_PREFIX)) {
       await handleAskButton(btn);
       return;
     }
-  });
+  }
 
   async function handleStopButton(interaction: ButtonInteraction): Promise<void> {
     const threadId = interaction.customId.slice(STOP_BTN_PREFIX.length);
@@ -662,19 +685,24 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       const by = await memberAuthor(thread, interaction.user.id, guildConfig.allowedRoles);
       const channel = threadChannelRef(thread);
       const tracker = new ToolProgressTracker(thread);
+      const hosts = buildHosts(client, guildId, { thread, requester: { id: interaction.user.id, username: interaction.user.username } });
       const session = new DiscordSurfaceSession({
         client,
         thread,
         guildId,
         emojiMap,
-        hosts: buildHosts(client, guildId),
+        hosts,
         toolTracker: tracker,
         channel,
         threadContext: initialThreadContext ?? undefined,
         threadChannelId: thread.id,
         behavior: behaviorFor(guildId),
       });
-      await runThroughCore(conversation, thread, tracker, span, () => core.resume(conversation, { kind: "question-answer", choice, by }, session));
+      try {
+        await runThroughCore(conversation, thread, tracker, span, () => core.resume(conversation, { kind: "question-answer", choice, by }, session));
+      } finally {
+        dropUnsubmittedDraft(hosts);
+      }
     });
   }
 
@@ -703,51 +731,6 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     }
   }
 
-  async function handleApprovalButton(interaction: ButtonInteraction): Promise<void> {
-    const isAdd = interaction.customId.startsWith(AUTOMOD_BTN_PREFIX);
-    const prefix = isAdd ? AUTOMOD_BTN_PREFIX : AUTOMOD_DEL_BTN_PREFIX;
-    const rest = interaction.customId.slice(prefix.length);
-    const lastColon = rest.lastIndexOf(":");
-    if (lastColon === -1) return;
-    const threadId = rest.slice(0, lastColon);
-    const decision = rest.slice(lastColon + 1); // "approve" | "reject"
-
-    const pending = pendingApprovals.get(threadId);
-    if (!pending) {
-      await interaction.reply({ content: `This approval has expired — the bot was restarted. Please re-ask the agent to ${isAdd ? "add" : "remove"} the keyword.`, flags: MessageFlags.Ephemeral });
-      return;
-    }
-    if (interaction.user.id !== pending.triggeredByUserId) {
-      await interaction.reply({ content: `Only <@${pending.triggeredByUserId}> can respond to this approval.`, flags: MessageFlags.Ephemeral });
-      return;
-    }
-    pendingApprovals.delete(threadId);
-    await interaction.deferUpdate();
-
-    const { systemMessage } = await applyAutomodDecision(interaction, client, pending.action, pending.ruleId, pending.ruleName, pending.keyword, decision === "approve" ? "approve" : "reject");
-
-    const thread = await client.channels.fetch(threadId).catch(() => null);
-    if (!thread?.isThread()) return;
-    const guildId = thread.guildId;
-    const guildConfig = config.guildConfig[guildId];
-    if (!guildConfig) return;
-    const conversation: ConversationRef = { surface: SURFACE, spaceId: guildId, conversationId: threadId };
-
-    await withInteractionSpan("discord.interaction", { "discord.thread_id": threadId, "discord.guild_id": guildId, "discord.user_id": interaction.user.id, "discord.trigger": "approval_resume" }, async (span) => {
-      const emojiMap = buildEmojiMap(guildConfig.emojis ?? []);
-      const { initialThreadContext } = store.load(conversation);
-      const by = await memberAuthor(thread, interaction.user.id, guildConfig.allowedRoles);
-      const channel = threadChannelRef(thread);
-      const tracker = new ToolProgressTracker(thread);
-      const session = new DiscordSurfaceSession({
-        client, thread, guildId, emojiMap, hosts: buildHosts(client, guildId), toolTracker: tracker,
-        channel, threadContext: initialThreadContext ?? undefined, threadChannelId: thread.id,
-        behavior: behaviorFor(guildId),
-      });
-      await runThroughCore(conversation, thread, tracker, span, () => core.resume(conversation, { kind: "approval", decision: decision === "approve" ? "approved" : "rejected", by, systemMessage }, session));
-    });
-  }
-
   // ── Message cache lifecycle ─────────────────────────────────────────────────
   client.on(Events.MessageUpdate, (oldMsg, newMsg) => {
     if (!newMsg.guildId || newMsg.partial) return;
@@ -773,6 +756,9 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     logger.info({ tag: c.user.tag }, "Logged in");
     logger.info({ guilds: Object.keys(config.guildConfig) }, "Watching guilds");
     await registerWikiSyncCommands(c).catch((err) => logger.error({ err }, "failed to register wiki-sync commands"));
+    await announceInterruptedApprovals(serverActionsDeps, interruptedApprovals);
+    await sweepExpiredApprovals(serverActionsDeps);
+    setInterval(() => void sweepExpiredApprovals(serverActionsDeps), APPROVAL_SWEEP_INTERVAL_MS);
   });
 
   // Startup cleanup schedules (ported from the old startBot()).

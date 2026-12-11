@@ -305,72 +305,6 @@ export const listAutomodRulesEntry: ToolEntry<"discord"> = {
   },
 };
 
-export const addAutomodKeywordEntry: ToolEntry<"discord"> = {
-  name: "add_automod_keyword",
-  definition: {
-    name: "add_automod_keyword",
-    description:
-      "Add a single keyword to an existing automod rule's keyword_filter. This triggers an approval gate — do NOT call ask_question first, the moderator is prompted automatically. Only works for KEYWORD and MEMBER_PROFILE rules.\n\nWildcard syntax: *word* = anywhere, word* = prefix, *word = suffix, word = whole-word. Max 60 chars.",
-    parameters: {
-      type: "object",
-      properties: {
-        rule_id: { type: "string", description: "The automod rule ID (snowflake). Get this from list_automod_rules." },
-        keyword: { type: "string", description: "The keyword string to add. Max 60 characters." },
-      },
-      required: ["rule_id", "keyword"],
-    },
-  },
-  requiresHosts: ["discord"],
-  async execute(input, ctx) {
-    if (!ctx.owner) return { content: "Cannot request this change right now — the original requester's identity was lost mid-conversation." };
-    const raw = await ctx.discord.addAutomodKeyword({ ruleId: input.rule_id as string, keyword: input.keyword as string });
-    if ("error" in raw) return { content: raw.error };
-    ctx.pending?.push({
-      kind: "approval",
-      payload: {
-        action: "automod-keyword-add",
-        summary: `Add keyword "${raw.keyword}" to rule "${raw.ruleName}"`,
-        authorizedResponder: ctx.owner,
-        platform: { surface: "discord", ruleId: raw.ruleId, ruleName: raw.ruleName, keyword: raw.keyword, keywordFilterAfter: raw.newKeywordFilter },
-      },
-    });
-    return { content: `Keyword addition queued for moderator approval. The moderator will see a confirmation prompt showing the change to rule "${raw.ruleName}".` };
-  },
-};
-
-export const deleteAutomodKeywordEntry: ToolEntry<"discord"> = {
-  name: "delete_automod_keyword",
-  definition: {
-    name: "delete_automod_keyword",
-    description:
-      "Remove a single keyword from an existing automod rule's keyword_filter. This triggers an approval gate — do NOT call ask_question first. Returns an error if the keyword is not found.",
-    parameters: {
-      type: "object",
-      properties: {
-        rule_id: { type: "string", description: "The automod rule ID (snowflake). Get this from list_automod_rules." },
-        keyword: { type: "string", description: "The keyword string to remove. Must match an existing entry." },
-      },
-      required: ["rule_id", "keyword"],
-    },
-  },
-  requiresHosts: ["discord"],
-  async execute(input, ctx) {
-    if (!ctx.owner) return { content: "Cannot request this change right now — the original requester's identity was lost mid-conversation." };
-    const raw = await ctx.discord.deleteAutomodKeyword({ ruleId: input.rule_id as string, keyword: input.keyword as string });
-    if ("error" in raw) return { content: raw.error };
-    ctx.pending?.push({
-      kind: "approval",
-      payload: {
-        action: "automod-keyword-delete",
-        summary: `Remove keyword "${raw.keyword}" from rule "${raw.ruleName}"`,
-        authorizedResponder: ctx.owner,
-        platform: { surface: "discord", ruleId: raw.ruleId, ruleName: raw.ruleName, keyword: raw.keyword, keywordFilterAfter: raw.newKeywordFilter },
-      },
-    });
-    return { content: `Keyword deletion queued for moderator approval. The moderator will see a confirmation prompt showing the removal from rule "${raw.ruleName}".` };
-  },
-};
-
 export const timeoutMemberEntry: ToolEntry<"discord"> = {
   name: "timeout_member",
   definition: {
@@ -558,8 +492,6 @@ export const DISCORD_TOOL_ENTRIES: ToolEntry<"discord">[] = [
   getCurrentMemberInfoEntry,
   searchAuditLogEntry,
   listAutomodRulesEntry,
-  addAutomodKeywordEntry,
-  deleteAutomodKeywordEntry,
   timeoutMemberEntry,
   sendAlertMessageEntry,
   inspectImageEntry,

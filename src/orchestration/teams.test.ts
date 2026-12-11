@@ -188,6 +188,13 @@ describe("parseTeams: inline discord block", () => {
     ).toThrow(/wiki\.statusChannelId is not allowed — use the space-level statusChannelId field instead/);
   });
 
+  test("accepts the server-actions module", () => {
+    const out = parseTeams({
+      a: { spaces: [{ surface: "discord", spaceId: "g1", discord: { allowedRoles: [], enabledModules: ["server-actions"] } }] },
+    });
+    expect(out["a"]?.spaces[0]?.discord?.enabledModules).toEqual(["server-actions"]);
+  });
+
   test("rejects an invalid enabledModules entry", () => {
     expect(() =>
       parseTeams({ a: { spaces: [{ surface: "discord", spaceId: "g1", discord: { allowedRoles: [], enabledModules: ["bogus"] } }] } }),

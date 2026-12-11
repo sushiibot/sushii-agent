@@ -19,7 +19,7 @@ import type {
   TurnEndContext,
   TurnResumption,
 } from "./contracts.ts";
-import { conversationKey } from "./contracts.ts";
+import { conversationKey, type ConversationData } from "./contracts.ts";
 import { isAuthorized, isPersonalSpace, spaceKey } from "../orchestration/authz.ts";
 import { moderationEnabled } from "../guildConfig.ts";
 import { principalAliasUserIds, resolvePrincipal } from "../orchestration/principals.ts";
@@ -81,6 +81,14 @@ interface ActiveTurn {
    *  someone else is consumed. The deriver attributes to THIS, not the initiator, so a fact stated by
    *  a mid-loop interjector lands in their bucket, not the turn starter's. */
   lastUserAuthor: AuthorRef;
+  /** System notes appended while this turn runs, written by its own save so that save can't drop them. */
+  notes: string[];
+}
+
+function systemNoteMessage(text: string): ConversationData["messages"][number] {
+  // Notes can carry user-controlled text; keep it from closing this block or starting a forged one.
+  const safe = text.replace(/\[/g, "(").replace(/\]/g, ")").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ");
+  return { role: "user", content: `[System: ${safe}]` };
 }
 
 export function createAgentCore(deps: AgentCoreDeps): AgentCore {
@@ -248,13 +256,16 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       // reset_conversation tool ran: clear this conversation's stored history (durable memory is
       // untouched). Applied here, after the turn, so it isn't clobbered by the normal save below.
       deps.store.save(conversation, { messages: [], initialThreadContext: null });
+      turn.notes = [];
     } else {
       // Freeze the surface's first-turn fetched context: once stored it's reused verbatim (stable
       // prompt prefix, C11). Ports the old saveConversation, which persisted the turn's threadContext.
+      const notes = turn.notes.slice();
       deps.store.save(conversation, {
-        messages: result.messages,
+        messages: [...result.messages, ...notes.map(systemNoteMessage)],
         initialThreadContext: data.initialThreadContext ?? pc.threadContext ?? null,
       });
+      turn.notes.splice(0, notes.length);
     }
 
     if (result.cancelled) {
@@ -293,6 +304,21 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     return { status: "completed", reply: result.reply };
   }
 
+  function persistNotes(conversation: ConversationRef, notes: readonly string[]): void {
+    if (notes.length === 0) return;
+    const data = deps.store.load(conversation);
+    deps.store.save(conversation, {
+      messages: [...data.messages, ...notes.map(systemNoteMessage)],
+      initialThreadContext: data.initialThreadContext ?? null,
+    });
+  }
+
+  /** Writes notes the turn's own save didn't carry: ones added after it, or all of them if the turn threw. */
+  function endTurn(key: string, conversation: ConversationRef, turn: ActiveTurn): void {
+    activeTurns.delete(key);
+    persistNotes(conversation, turn.notes.splice(0));
+  }
+
   return {
     async handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult> {
       const key = conversationKey(inbound.conversation);
@@ -310,6 +336,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         cancelRequested: false,
         queue: [],
         lastUserAuthor: inbound.author,
+        notes: [],
       };
       activeTurns.set(key, turn);
       try {
@@ -326,7 +353,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       } catch (err) {
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
-        activeTurns.delete(key);
+        endTurn(key, inbound.conversation, turn);
       }
     },
 
@@ -343,17 +370,18 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         cancelRequested: false,
         queue: [],
         lastUserAuthor: resumption.by,
+        notes: [],
       };
       activeTurns.set(key, turn);
       try {
         // A resumed turn is always a human-driven continuation (button click), never the
-        // autonomous auto-mod driver itself — pausing tools (ask_question, keyword approvals)
-        // aren't in AUTO_MOD_ONLY_TOOLS, so this can't strand a paused auto-mod turn.
+        // autonomous auto-mod driver itself — ask_question isn't in AUTO_MOD_ONLY_TOOLS, so this
+        // can't strand a paused auto-mod turn.
         return await runTurn(conversation, turn, session, formatResumptionAsUserTurn(resumption), undefined, false);
       } catch (err) {
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
-        activeTurns.delete(key);
+        endTurn(key, conversation, turn);
       }
     },
 
@@ -364,6 +392,12 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       if (!sameAuthor(turn.initiator, byAuthor)) return { status: "forbidden", owner: turn.initiator };
       turn.cancelRequested = true;
       return { status: "cancelling" };
+    },
+
+    appendSystemNote(conversation: ConversationRef, text: string): void {
+      const turn = activeTurns.get(conversationKey(conversation));
+      if (turn) turn.notes.push(text);
+      else persistNotes(conversation, [text]);
     },
   };
 }

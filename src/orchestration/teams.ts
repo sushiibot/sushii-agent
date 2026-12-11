@@ -80,7 +80,7 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((s) => typeof s === "string");
 }
 
-const MODULE_IDS: ModuleId[] = ["moderation", "mcp", "ops-triage", "screening"];
+const MODULE_IDS: ModuleId[] = ["moderation", "mcp", "ops-triage", "screening", "server-actions"];
 
 /** Validate + narrow a space's inline `discord` block to the `GuildConfig` shape. Rejects
  *  `wiki.statusChannelId` — that field belongs on the space itself (see TeamSpace.statusChannelId)

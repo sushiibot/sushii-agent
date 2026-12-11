@@ -1,5 +1,5 @@
-// Concrete DiscordToolHost — wraps a discord.js Client. Ports src/tools/{addAutomodKeyword,
-// automodUtils,channelUtils,deleteAutomodKeyword,fetchChannelMessages,getChannelInfo,
+// Concrete DiscordToolHost — wraps a discord.js Client. Ports src/tools/{
+// automodUtils,channelUtils,fetchChannelMessages,getChannelInfo,
 // getCurrentMemberInfo,getGuildInfo,listAutomodRules,listGuildChannels,listGuildRoles,
 // searchAuditLog,searchGuildMessages,sendAlertMessage,timeoutMember}.ts. The deletion half of
 // deleteUserMessages.ts lives here (candidate selection lives in DiscordMessageCacheHost); see
@@ -34,16 +34,10 @@ import type {
   DiscordMemberInfo,
   DiscordMessageResult,
   DiscordModerationConfig,
-  DiscordPendingAutomodEdit,
   DiscordRoleInfo,
   DiscordSendAlertResult,
   DiscordTimeoutResult,
 } from "../../../core/tools/hosts.ts";
-
-const SUPPORTED_AUTOMOD_TRIGGER_TYPES = [
-  AutoModerationRuleTriggerType.Keyword,
-  AutoModerationRuleTriggerType.MemberProfile,
-];
 
 function channelTypeName(type: ChannelType): string {
   switch (type) {
@@ -149,32 +143,6 @@ export class DiscordHost {
     private readonly guildId: string,
     private readonly guildConfig: GuildConfig | undefined,
   ) {}
-
-  private async fetchAutomodRule(ruleId: string): Promise<
-    { ruleId: string; ruleName: string; keywordFilter: string[]; regexPatterns: string[]; allowList: string[] } | { error: string }
-  > {
-    try {
-      const guild = await this.client.guilds.fetch(this.guildId);
-      let rule;
-      try {
-        rule = await guild.autoModerationRules.fetch({ autoModerationRule: ruleId, force: true });
-      } catch {
-        return { error: `Rule ${ruleId} not found or bot lacks MANAGE_GUILD permission.` };
-      }
-      if (!SUPPORTED_AUTOMOD_TRIGGER_TYPES.includes(rule.triggerType as AutoModerationRuleTriggerType)) {
-        return { error: `Rule "${rule.name}" has trigger type ${rule.triggerType} which does not support keyword_filter. Only KEYWORD and MEMBER_PROFILE rules support this.` };
-      }
-      return {
-        ruleId: rule.id,
-        ruleName: rule.name,
-        keywordFilter: [...(rule.triggerMetadata.keywordFilter ?? [])],
-        regexPatterns: [...(rule.triggerMetadata.regexPatterns ?? [])],
-        allowList: [...(rule.triggerMetadata.allowList ?? [])],
-      };
-    } catch (err) {
-      return { error: `Failed to fetch automod rule: ${err}` };
-    }
-  }
 
   async fetchChannelMessages(args: {
     channelId: string; messageId?: string; before?: string; after?: string; around?: string; limit?: number;
@@ -502,49 +470,6 @@ export class DiscordHost {
     } catch (err) {
       return { error: `Failed to fetch automod rules: ${err}` };
     }
-  }
-
-  async addAutomodKeyword(args: { ruleId: string; keyword: string }): Promise<DiscordPendingAutomodEdit | { error: string }> {
-    if (args.keyword.length > 60) return { error: `Keyword "${args.keyword}" exceeds the 60-character Discord limit.` };
-    const ruleData = await this.fetchAutomodRule(args.ruleId);
-    if ("error" in ruleData) return ruleData;
-
-    const normalizedKeyword = args.keyword.toLowerCase();
-    if (ruleData.keywordFilter.some((k) => k.toLowerCase() === normalizedKeyword)) {
-      return { error: `Keyword "${args.keyword}" is already in rule "${ruleData.ruleName}". No change made.` };
-    }
-    if (ruleData.keywordFilter.length >= 1000) {
-      return { error: `Rule "${ruleData.ruleName}" already has 1000 keywords, which is the Discord limit. Remove some before adding more.` };
-    }
-
-    return {
-      ruleId: ruleData.ruleId,
-      ruleName: ruleData.ruleName,
-      keyword: args.keyword,
-      newKeywordFilter: [...ruleData.keywordFilter, args.keyword],
-      regexPatterns: ruleData.regexPatterns,
-      allowList: ruleData.allowList,
-    };
-  }
-
-  async deleteAutomodKeyword(args: { ruleId: string; keyword: string }): Promise<DiscordPendingAutomodEdit | { error: string }> {
-    const ruleData = await this.fetchAutomodRule(args.ruleId);
-    if ("error" in ruleData) return ruleData;
-
-    const normalizedTarget = args.keyword.toLowerCase();
-    const existing = ruleData.keywordFilter.find((k) => k.toLowerCase() === normalizedTarget);
-    if (!existing) {
-      return { error: `Keyword "${args.keyword}" was not found in rule "${ruleData.ruleName}". Use list_automod_rules to see current keywords.` };
-    }
-
-    return {
-      ruleId: ruleData.ruleId,
-      ruleName: ruleData.ruleName,
-      keyword: existing,
-      newKeywordFilter: ruleData.keywordFilter.filter((k) => k !== existing),
-      regexPatterns: ruleData.regexPatterns,
-      allowList: ruleData.allowList,
-    };
   }
 
   getModerationConfig(): DiscordModerationConfig | null {

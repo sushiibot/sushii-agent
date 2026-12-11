@@ -1,6 +1,6 @@
 # Privacy Policy — sushii-agent
 
-Last updated: October 16, 2026
+Last updated: December 10, 2026
 
 This policy covers the sushii-agent Discord application ("the bot", "we", "us"). It is
 separate from, and does not apply to, other sushii bots or services.
@@ -64,6 +64,7 @@ rely on that admin's authority to configure the bot for their server, consistent
 | Screening verdicts and flagged-message evidence | Up to 30 days from the screening record's creation |
 | Submitted feedback | Up to 30 days; no separate conversation snapshot is stored |
 | Pending questions | Up to 24 hours |
+| Server-change approval requests (requester and approver IDs, the proposed changes) | Up to 30 days after the request is decided or expires |
 | Raw wiki-sync inbox files and legacy session transcripts | Up to 30 days; new wiki sessions run in memory and inbox files are removed when the sweep finishes |
 | Curated wiki knowledge and persistent memory | Kept while needed for the enabled feature, until removed; not subject to the message/transcript expiry |
 

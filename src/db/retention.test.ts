@@ -70,6 +70,24 @@ describe("content retention", () => {
     expect(db.query("SELECT * FROM pending_questions").all()).toEqual([]);
   });
 
+  test("approval purge keeps pending/applying and recent rows, ageing expired rows from expiry", () => {
+    const insert = (id: string, status: string, expiresAt: number, decidedAt: number | null) =>
+      db.run(`INSERT INTO pending_approvals (id, guild_id, thread_id, requester_id, batch, status, created_at, expires_at, decided_at)
+        VALUES (?, 'guild', 'thread', 'user', '{}', ?, 0, ?, ?)`, [id, status, expiresAt, decidedAt]);
+    const old = NOW - CLEANUP_RETENTION_MS;
+    insert("old-pending", "pending", old, null);
+    insert("old-applying", "applying", old, old);
+    insert("old-applied", "applied", NOW, old);
+    insert("old-rejected", "rejected", NOW, old);
+    insert("old-expired", "expired", old, null);
+    insert("old-interrupted", "interrupted", NOW, old);
+    insert("recent-applied", "applied", NOW, old + 1);
+    insert("recent-expired", "expired", old + 1, null);
+    purgeRetainedContent(db);
+    expect(db.query("SELECT id FROM pending_approvals ORDER BY id").all().map((r) => (r as { id: string }).id))
+      .toEqual(["old-applying", "old-pending", "recent-applied", "recent-expired"]);
+  });
+
   test("screening reads refuse expired evidence before the next sweep", () => {
     db.run(`INSERT INTO screening_verdicts (guild_id, channel_id, user_id, message_id, kind, judged, created_at)
       VALUES ('guild', 'channel', 'user', 'old', 'text', 'snapshot', ?)`, [NOW - CONTENT_RETENTION_MS]);

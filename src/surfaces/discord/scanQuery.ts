@@ -1,0 +1,2 @@
+export const SCAN_QUERY =
+  "[System: Perform initial server scan. Use listGuildChannels, listGuildRoles, and getRecentActivity to gather information about this server's structure and recent activity. Then call updateServerContext with a concise summary covering channels, roles, and any notable patterns. Identify the channel that holds the server rules and record only its channel ID — never the rule text itself, which can change independently. This is a background initialization task — do not address the user directly.]";

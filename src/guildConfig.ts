@@ -3,7 +3,7 @@ import type { ScreeningRuleId } from "./modules/screening/rules.ts";
 
 /** Agent modules a guild can enable. Wiki participation is not a module — it's driven by a
  *  team's `wiki.wikiId` plus the space's `wiki: "source"|"read"` role (see orchestration/teams.ts). */
-export type ModuleId = "moderation" | "mcp" | "ops-triage" | "screening";
+export type ModuleId = "moderation" | "mcp" | "ops-triage" | "screening" | "server-actions";
 
 export interface GuildConfig {
   allowedRoles: string[];
@@ -62,6 +62,15 @@ export function moderationEnabled(surface: string, spaceId: string): boolean {
   const cfg = config.guildConfig[spaceId];
   if (!cfg) return false;
   return resolvedModules(cfg).includes("moderation");
+}
+
+/** Whether the server-actions module is active for this space — Discord-only, configured guild,
+ *  "server-actions" among its resolved modules. */
+export function serverActionsEnabled(surface: string, spaceId: string): boolean {
+  if (surface !== "discord") return false;
+  const cfg = config.guildConfig[spaceId];
+  if (!cfg) return false;
+  return resolvedModules(cfg).includes("server-actions");
 }
 
 /** Whether the auto-mod trigger path is even in play for this guild — factored out of the gateway's

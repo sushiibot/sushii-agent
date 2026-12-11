@@ -211,6 +211,7 @@ export async function runLoop(
       if (!entry) return { call, value: `Unknown tool: ${call.toolName}` };
 
       let input = call.input;
+      // Draft tools rely on execute starting in call order; an async interceptor here can reorder them.
       if (deps.interceptors?.interceptTool) {
         const verdict = await deps.interceptors.interceptTool({
           conversation: ctx.conversation,
@@ -255,7 +256,7 @@ export async function runLoop(
       output: { type: "text", value: resultByCallId.get(call.toolCallId)!.value },
     }));
 
-    // A pausing tool must be called alone — mirrors the old ask_question/automod-approval rule.
+    // A pausing tool (ask_question) must be called alone.
     if (paused.length > 0 && toolCalls.length === 1) {
       return { toolMessage: { role: "tool", content: parts }, pending: paused[0].pending };
     }
