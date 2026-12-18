@@ -28,8 +28,10 @@ use these messages for context, search, screening, moderation or wiki updates.
 - **To maintain conversation context.** Recent messages in a thread are stored so the bot
   can hold a coherent conversation across multiple turns.
 - **To remember guild-specific context.** The bot can build a channel directory. Authorized
-  moderators can confirm notes about server practices for use in other threads in the
-  same server. The bot does not automatically create member profiles from these conversations.
+  moderators can save shared notes for use in other threads on the same server.
+  The bot may send recent moderator discussions in eligible threads to the configured
+  AI provider for background review. Explicit requests and agreed workflows can be
+  saved automatically with source links and a 24-hour Undo button. The bot does not automatically create member profiles from these conversations.
 
 We do not use message content to train machine learning or AI models, and we do not sell,
 share, or disclose it to third parties except as described above (our LLM provider) or as
@@ -64,6 +66,7 @@ rely on that admin's authority to configure the bot for their server, consistent
 | Conversation transcripts, including tool results and initial context | Up to 30 days from the conversation record's creation; continued activity does not extend its lifetime |
 | Screening verdicts and flagged-message evidence | Up to 30 days from the screening record's creation |
 | Submitted feedback | Up to 30 days; no separate conversation snapshot is stored |
+| Background review message pointers and Undo records | Usable for 24 hours from last activity or save, then removed by hourly cleanup |
 | Pending questions | Up to 24 hours |
 | Server-change approval requests (requester and approver IDs, the proposed changes) | Up to 30 days after the request is decided or expires |
 | Raw wiki-sync inbox files and legacy session transcripts | Up to 30 days; new wiki sessions run in memory and inbox files are removed when the sweep finishes |

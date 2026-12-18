@@ -2,6 +2,7 @@
 // (SpaceMemoryStore, contracts.ts §8), web_search/fetch_url_content hit Exa directly (no
 // discord.js), and ask_question only needs ctx.pending + ctx.owner.
 import type { ToolEntry } from "../../contracts.ts";
+import { eligibleTitle, explicitFact, safeReference } from "../../memory/dream.ts";
 import { DIRECTORY_TITLE } from "../../memory/notebook.ts";
 import { CORE_PROFILE_TITLE } from "../../stores/index.ts";
 import "../pendingSink.ts";
@@ -13,7 +14,7 @@ export const memoryEntry: ToolEntry = {
   name: "memory",
   definition: {
     name: "memory",
-    description: "Shared reference notebook for this server. inspect shows current injection and previousTurn for the last answer or question in this thread, if available. read with no arguments lists titles, with query searches, with title reads one note. Write or delete only durable server-wide procedures, conventions and pointers. Save changes under the same title. Discord requires moderator confirmation. Never save individual profiles, case evidence, sanctions, member IDs, credentials or current state. DMs only support inspecting reply style.",
+    description: "Shared reference notebook for this server. inspect shows current injection and previousTurn for the last answer or question in this thread, if available. read with no arguments lists titles, with query searches, with title reads one note. Write or delete only durable server-wide procedures, conventions and pointers. Save changes under the same title. Clear new Discord requests save the moderator’s literal wording with Undo. Edits, deletions and ambiguous saves require confirmation. Never save individual profiles, case evidence, sanctions, member IDs, credentials or current state. DMs only support inspecting reply style.",
     parameters: {
       type: "object",
       properties: {
@@ -55,13 +56,15 @@ export const memoryEntry: ToolEntry = {
     const max = directory ? MAX_SERVER_CONTEXT_CHARS : 900;
     if (after !== null && (!after || after.length > max)) return { content: `Provide 1 to ${max} characters.` };
     // Channel and role references are useful pointers. A member identifier or case is not.
-    const check = (title + " " + after).replace(/https:\/\/discord\.com\/channels\/\d+\/\d+(?:\/\d+)?\b|\bmsg:\d+\/\d+\b|<#\d+>|<@&\d+>|\b(?:c|r):\d+\b/g, "")
-      .replace(/\b(?:if|when|whenever|after|once|from) (?:a |the |an )?(?:user|member|someone|anyone|account) (?:who )?(?:is|was|has been) (?:banned|muted|warned|timed out|kicked)\b/gi, "");
-    if (after && /<@!?\d+>|\bu:\d+|\b\d{17,20}\b|\bcase\s*#?\d+|\b(?:was|is|has been) (?:banned|muted|warned|timed out|kicked)\b|\b(?:password|api[_ -]?key|token)\s*[:=]/i.test(check)) {
+    if (after && !safeReference(title + " " + after)) {
       return { content: "Leave member identifiers, case records, live sanctions and secrets out of shared notes. Use the authoritative tools." };
     }
     const before = current();
     if (after === before) return { content: after === null ? "No such note." : "Already saved." };
+    if (before === null && after && book.save && eligibleTitle(title) && explicitFact(book.authored)) {
+      if (await book.save(title, ctx.abortSignal)) return { content: "Saved the moderator’s original wording with source and 24-hour Undo." };
+      if (ctx.abortSignal?.aborted || current() !== before) return denied;
+    }
     if (!await book.confirm(ctx.owner.userId, { title, before, after, signal: ctx.abortSignal }) ||
         ctx.abortSignal?.aborted) return denied;
     if (current() !== before) {

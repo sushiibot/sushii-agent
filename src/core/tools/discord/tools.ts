@@ -43,6 +43,30 @@ export const fetchChannelMessagesEntry: ToolEntry<"discord"> = {
   },
 };
 
+export const searchDiscussionsEntry: ToolEntry<"discord"> = {
+  name: "search_discussions",
+  definition: {
+    name: "search_discussions",
+    description: "Find earlier discussions, decisions and competing proposals across this server. Use 1–3 topic keywords. Returns up to five distinct visible threads/channels with nearby quotes and exact source links. Defaults to recent cache then live Discord if empty. Use history=true for older, archived or missing discussions.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 150 },
+        history: { type: "boolean" },
+        offset: { type: "integer", minimum: 0, maximum: 5000, description: "Live result offset for older pages, normally increments of 25." },
+        channel_id: { type: "string", pattern: "^[0-9]+$" },
+        author_id: { type: "string", pattern: "^[0-9]+$" },
+      },
+      required: ["query"],
+    },
+  },
+  requiresHosts: ["discord"],
+  async execute(input, ctx) {
+    if (!ctx.discord.searchDiscussions || !String(input.query).trim()) return { content: "Provide a topic in a moderator conversation." };
+    return { content: await ctx.discord.searchDiscussions(input as { query: string }, ctx.abortSignal) };
+  },
+};
+
 export const searchGuildMessagesEntry: ToolEntry<"discord"> = {
   name: "search_guild_messages",
   definition: {
@@ -493,6 +517,7 @@ export const inspectImageEntry: ToolEntry<"discord"> = {
 
 export const DISCORD_TOOL_ENTRIES: ToolEntry<"discord">[] = [
   fetchChannelMessagesEntry,
+  searchDiscussionsEntry,
   searchGuildMessagesEntry,
   getChannelInfoEntry,
   listGuildRolesEntry,

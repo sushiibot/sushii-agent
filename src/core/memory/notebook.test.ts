@@ -156,3 +156,16 @@ test("a follow-up can inspect the actual previous injection and cannot bring del
   recent.record("thread", book, true);
   expect(recent.get("thread")).toBeUndefined();
 });
+
+test("only a new, explicit workflow can bypass the confirmation preview", async () => {
+  let saves = 0, previews = 0;
+  book.save = async () => { saves++; return true; };
+  book.confirm = async () => { previews++; return false; };
+  const write = () => memoryEntry.execute({ action: "write", title: "Translations", content: "Route translation requests to Orchid." }, ctx);
+  await write();
+  book.authored = "Remember for the server that translation requests go to Orchid.";
+  expect((await write()).content).toContain("Undo");
+  store.upsert(book.key, "Translations", "Previous procedure.");
+  await write();
+  expect([saves, previews]).toEqual([1, 2]);
+});

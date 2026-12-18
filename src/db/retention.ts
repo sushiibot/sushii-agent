@@ -31,6 +31,8 @@ export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = 
     db.run("DELETE FROM conversations WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM local_tasks WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM pending_questions WHERE created_at <= ?", [now - DAY_MS]);
+    db.run("DELETE FROM memory_candidates WHERE updated_at <= ?", [now - DAY_MS]);
+    db.run("DELETE FROM memory_undo WHERE created_at <= ?", [now - DAY_MS]);
     purgeApprovals(db, now, maxAgeMs);
   })();
 }

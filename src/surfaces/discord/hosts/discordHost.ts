@@ -275,7 +275,7 @@ export class DiscordHost {
       if (args.sortOrder) query.sort_order = args.sortOrder;
 
       interface APIMessageAuthor { id: string; username: string; global_name?: string | null }
-      interface APIMessage { id: string; channel_id: string; author: APIMessageAuthor; content: string; timestamp: string; referenced_message?: APIMessage | null }
+      interface APIMessage { hit?: boolean; id: string; channel_id: string; author: APIMessageAuthor; content: string; timestamp: string; referenced_message?: APIMessage | null }
       interface SearchResponse { total_results: number; messages: APIMessage[][]; doing_deep_historical_index?: boolean }
 
       const data = (await this.client.rest.get(`/guilds/${this.guildId}/messages/search`, {
@@ -287,7 +287,7 @@ export class DiscordHost {
       }
 
       const messages: DiscordMessageResult[] = data.messages.map((group) => {
-        const msg = group[0];
+        const msg = group.find(item => item.hit) ?? group[0];
         const ref = msg.referenced_message ?? null;
         return {
           discordId: msg.id,

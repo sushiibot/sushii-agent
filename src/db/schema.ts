@@ -448,3 +448,24 @@ export const webThreads = sqliteTable("web_threads", {
 });
 
 export const externalFileStores = sqliteTable("external_file_stores", { id: text("id").primaryKey(), config: text("config").notNull() });
+
+// Candidates are expiring pointers into existing message history, never another transcript.
+export const memoryCandidates = sqliteTable("memory_candidates", {
+  guildId: text("guild_id").notNull(),
+  threadId: text("thread_id").primaryKey(),
+  firstMessage: text("first_message").notNull(),
+  lastMessage: text("last_message").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+  nextAttempt: integer("next_attempt").notNull(),
+}, t => [index("memory_candidates_due").on(t.nextAttempt)]);
+
+export const memoryUndo = sqliteTable("memory_undo", {
+  id: text("id").primaryKey(),
+  guildId: text("guild_id").notNull(),
+  threadId: text("thread_id").notNull(),
+  noticeId: text("notice_id").notNull(),
+  title: text("title").notNull(),
+  previous: text("previous"),
+  savedHash: text("saved_hash").notNull(),
+  createdAt: integer("created_at").notNull(),
+});

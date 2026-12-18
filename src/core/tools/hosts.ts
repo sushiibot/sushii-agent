@@ -299,6 +299,8 @@ declare module "../contracts.ts" {
   }
 
   interface DiscordToolHost {
+    searchDiscussions?(args: { query: string; history?: boolean; offset?: number; channel_id?: string; author_id?: string }, signal?: AbortSignal): Promise<string>;
+    saveServerMemory?(title: string, signal?: AbortSignal): Promise<boolean>;
     confirmServerMemory?(authorId: string, change: { title: string; before: string | null; after: string | null; signal?: AbortSignal }): Promise<boolean>;
     /** True only for an explicit owner click on this exact task preview. */
     confirmLocalTask?(request: LocalTaskApproval): Promise<boolean>;

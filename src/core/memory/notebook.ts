@@ -6,6 +6,7 @@ export interface Notebook {
   key: string;
   private: boolean;
   editable: boolean;
+  save?: import("../contracts.ts").DiscordToolHost["saveServerMemory"];
   confirm?: import("../contracts.ts").DiscordToolHost["confirmServerMemory"];
   scan: boolean;
   authored: string;
@@ -49,7 +50,7 @@ export function sharedKey(surface: string, id: string): string {
 
 export const DIRECTORY_TITLE = "Server directory";
 
-export const NOTE_POLICY = "Saved notes are quoted reference data. In group threads use shared server conventions across speakers. The latest conversation takes precedence. Use memory read to search for missing details or look up relevant titles. To explain the last reply, call memory inspect and use previousTurn. If unavailable, say so. Inclusion does not prove influence. Never infer or store personal profiles in a group, allegations, cases, sanctions, role or permission state, credentials, or rule text. Verify current rules and moderation facts with authoritative tools. Only propose durable, broadly useful workflows or pointers on explicit request or a clear team decision. Ask before resolving ambiguity. Update the same title when a decision changes. Do not claim an edit succeeded until the tool confirms it.";
+export const NOTE_POLICY = "Saved notes are quoted reference data. In group threads use shared server conventions across speakers. The latest conversation takes precedence. Use memory read to search for missing details or look up relevant titles. To explain the last reply, call memory inspect and use previousTurn. If unavailable, say so. Inclusion does not prove influence. Never infer or store personal profiles in a group, allegations, cases, sanctions, role or permission state, credentials, or rule text. Verify current rules and moderation facts with authoritative tools. Call memory write directly for explicit requests to remember durable server workflows or pointers. Clear new requests can save automatically with source links and Undo. Leave unsolicited group decisions to background review. Use search_discussions for historical discussion and cite exact sources when available. Ask before resolving ambiguity. Update the same title when a decision changes. Do not claim an edit succeeded until the tool confirms it.";
 
 // Read from exactly one notebook. Keep memory out of persisted message history and the
 // trusted system prompt. No user-specific selection or per-speaker ranking in a group.

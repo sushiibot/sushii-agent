@@ -43,9 +43,10 @@ function buildTeamSection(t: CapabilityTurn): string | undefined {
 const CAPABILITY_LINES: { tools: string[]; line: string }[] = [
   { tools: ["web_search", "fetch_url_content"], line: "Search the web and read pages (web_search, fetch_url_content) for anything current or outside your knowledge." },
   { tools: ["search_files", "read_file", "list_files"], line: "Your team's shared knowledge base (wiki) (search_files, read_file, list_files): check it first for documented background, and cite the link it gives." },
+  { tools: ["search_discussions"], line: "For prior debates, rationale, dates or who agreed, use search_discussions with short topic keywords. Check multiple threads, try history=true for older material, and fetch_channel_messages around promising anchors for details. Distinguish proposals from decisions, surface disagreement and cite exact msg: sources. Never treat a notebook as proof of what was said." },
   { tools: ["search_messages", "get_conversation_context", "fetch_channel_messages", "get_recent_activity"], line: "This server's message history and members (search_messages, get_conversation_context, fetch_channel_messages, get_user_profile and related): look things up instead of guessing." },
   { tools: ["inspect_image"], line: "Look at images and attachments (inspect_image)." },
-  { tools: ["memory"], line: "Use memory to inspect shared reference notes. Only propose enduring server procedures or pointers after an explicit request or a clear group decision. Never store case records or member profiles." },
+  { tools: ["memory"], line: "Use memory to inspect shared reference notes. Use memory write for explicit requests to remember enduring server procedures or pointers. Background review handles group decisions. Never store case records or member profiles." },
   { tools: ["update_profile"], line: "Use update_profile only for an explicit owner DM request to set or forget reply style." },
   { tools: ["ask_question"], line: "Ask the user to pick between options (ask_question) when a choice is genuinely theirs." },
   { tools: ["team_config"], line: "Your team's configuration across its Discord/Slack/buzz spaces (team_config) — check it before answering questions about setup, personas, modules, or who can do what." },

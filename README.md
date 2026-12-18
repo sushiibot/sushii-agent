@@ -58,6 +58,7 @@ channel and copy its ID.
 | `OPENAI_BASE_URL` | no | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint |
 | `OPENAI_MODEL` | no | `openai/gpt-6-luna` | Chat model with tool calling |
 | `OPENAI_CONTEXT_LIMIT` | no | `200000` | Working context budget in tokens |
+| `DREAM_MODEL` | no | `deepseek/deepseek-v4.1-flash-1214` | Background moderator workflow review |
 | `COMPACTION_MODEL` | no | Chat model | Summaries and Discord thread titles |
 | `DATABASE_PATH` | no | `./data/sushii-agent.db` | SQLite path |
 | `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, Discord can still supply mentions and permitted REST history. Message caching, Discord wiki sync, server auto-scan, screening and the auto-mod trigger are off |
@@ -182,8 +183,21 @@ take precedence. Consult the live rules, cases, member state and mod logs for cu
 The bot never automatically builds member profiles or saves a diary of moderator conversations.
 
 - Ask “Remember for the server that translation requests go to the localization team.”
-  The bot can also propose a note after a clear group decision. Review the exact before
-  and after values. Only the authorized requester can confirm, within 60 seconds.
+  A clear new workflow can save verbatim with a source link and **Undo** for 24 hours.
+  Ambiguous saves, replacements, directory changes and deletions still show a 60-second
+  preview for the requester to confirm.
+- With Message Content on, every 15 minutes the bot checks eligible moderator discussions
+  after 20 minutes of quiet. It only considers threads where the bot was addressed or has
+  conversation history. The thread must be accessible to all configured moderator roles.
+  At most 30 recent messages are fetched. Flash selects a verbatim procedure and a later
+  agreement from a different moderator. The bot rechecks both sources and current roles,
+  skips incomplete discussions and existing titles, and posts the linked note with Undo.
+  It never backfills notes from historical searches.
+- Ask “Find the earlier translation discussions, including older threads. Who agreed and
+  what changed? Link the original messages.” The bot can group recent matches by thread,
+  search Discord history, load neighboring messages and cite sources. Results depend on
+  channel visibility, Discord indexing and pagination. Shared search excludes other
+  private threads and restricted channels outside this parent.
 - Ask “Which notes did you use?” to inspect the current and previous injection. The previous
   titles are held for up to 30 minutes in a bounded process cache. You can also ask
   “Search server notes for translations.” Ask to update the existing title or forget

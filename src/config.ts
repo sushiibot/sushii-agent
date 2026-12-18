@@ -15,6 +15,7 @@ export interface Config {
   openaiBaseUrl: string;
   openaiModel: string;
   compactionModel: string;
+  dreamModel: string;
   openaiContextLimit: number;
   databasePath: string;
   feedbackPath: string;
@@ -228,6 +229,7 @@ export const config: Config = {
   // Model for the compaction summarize-fold. Runs over long histories, so a cheap model is ideal;
   // empty falls back to openaiModel.
   compactionModel: optional("COMPACTION_MODEL", ""),
+  dreamModel: optional("DREAM_MODEL", "deepseek/deepseek-v4.1-flash-1214"),
   openaiContextLimit: positiveInt("OPENAI_CONTEXT_LIMIT", 200000),
   databasePath: optional("DATABASE_PATH", "./data/sushii-agent.db"),
   feedbackPath: optional("FEEDBACK_PATH", "./data/feedback"),

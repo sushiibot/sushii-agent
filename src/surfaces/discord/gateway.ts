@@ -16,6 +16,8 @@ import { conversationKey } from "../../core/contracts.ts";
 import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
 import type { SpaceMemoryStore } from "../../core/contracts.ts";
 import { sharedKey } from "../../core/memory/notebook.ts";
+import { searchDiscussions, type DiscussionQuery } from "./discussions.ts";
+import { handleUndo, UNDO_PREFIX, saveRequested, queueDiscussion, startDreams } from "./dreaming.ts";
 import { confirmServerMemory } from "./memoryConfirmation.ts";
 import { config, buildEmojiMap } from "../../config.ts";
 import { autoModGateOpen, chatEntryGateOpen, serverActionsEnabled } from "../../guildConfig.ts";
@@ -164,7 +166,7 @@ function approvalThread(thread: ThreadChannel): ApprovalThread {
 
 /** `turn` is set only for a real conversation turn: server actions are never offered to the
  *  background scan or the auto-mod driver. */
-function buildHosts(client: Client<true>, guildId: string, turn?: { thread: ThreadChannel; requester: { id: string; username: string } }, autoModScope?: AutoModScope): ToolHosts {
+function buildHosts(client: Client<true>, guildId: string, turn?: { thread: ThreadChannel; source?: { message: Message; memory: SpaceMemoryStore }; requester: { id: string; username: string } }, autoModScope?: AutoModScope): ToolHosts {
   const guildConfig = config.guildConfig[guildId];
   const serverActions = turn && serverActionsEnabled(SURFACE, guildId)
     ? new DiscordServerActionsHost(client, guildId, approvalThread(turn.thread), turn.requester)
@@ -174,8 +176,13 @@ function buildHosts(client: Client<true>, guildId: string, turn?: { thread: Thre
   // team wiki this space reads, rooted at it.
   const wiki = wikiFor("discord", guildId);
   const fs = wiki?.reads ? createWikiFsHost(wiki.wikiId) : undefined;
+  const discord = new DiscordHost(client, guildId, guildConfig, autoModScope);
   return {
-    discord: Object.assign(new DiscordHost(client, guildId, guildConfig, autoModScope), {
+    discord: Object.assign(discord, {
+      searchDiscussions: turn ? (args: DiscussionQuery, signal?: AbortSignal) =>
+        searchDiscussions(getDb(), client, turn.thread, turn.requester.id, discord, args, signal) : undefined,
+      saveServerMemory: turn?.source ? (title: string, signal?: AbortSignal) =>
+        saveRequested(getDb(), turn.source!.memory, turn.thread, turn.source!.message, title, null, signal) : undefined,
       confirmServerMemory: turn ? (authorId: string, change: Parameters<typeof confirmServerMemory>[2]) =>
         confirmServerMemory(turn.thread, authorId, change) : undefined,
     }),
@@ -310,6 +317,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     const isMention = mentionsBot(message.mentions, client.user.id, config.discordMessageContent);
     const isReply = !isMention && !!message.reference?.messageId &&
       (message.mentions.repliedUser?.id === client.user.id || await isReplyToBot(message, client.user.id));
+    if (config.discordMessageContent && message.channel.isThread()) {
+      try { queueDiscussion(getDb(), message, isMention || isReply); }
+      catch { logger.warn("Could not queue notebook review"); }
+    }
     if (!chatEntryGateOpen(guildConfig, { isMention, isReply, memberRoleIds: message.member ? [...message.member.roles.cache.keys()] : null })) return;
 
     const guildId = message.guildId;
@@ -418,7 +429,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         span.setAttribute("agent.thread_context_chars", threadContext.length);
         span.setAttribute("agent.interstitial_chars", turnText.length - baseText.length);
         const tracker = new ToolProgressTracker(thread);
-        const hosts = buildHosts(client, guildId, { thread, requester: { id: message.author.id, username: message.author.username } });
+        const hosts = buildHosts(client, guildId, { thread, source: { message, memory }, requester: { id: message.author.id, username: message.author.username } });
         const session = new DiscordSurfaceSession({
           client,
           thread,
@@ -589,6 +600,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     if (!interaction.isButton()) return;
     const btn = interaction as ButtonInteraction;
 
+    if (btn.customId.startsWith(UNDO_PREFIX)) {
+      await handleUndo(getDb(), memory, btn).catch(() => logger.warn("Notebook undo failed"));
+      return;
+    }
     if (btn.customId.startsWith(STOP_BTN_PREFIX)) {
       await handleStopButton(btn);
       return;
@@ -731,6 +746,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   client.once(Events.ClientReady, async (c) => {
     logger.info({ tag: c.user.tag, messageContentRequested: c.options.intents.has(GatewayIntentBits.MessageContent) }, "Logged in");
     logger.info({ guilds: Object.keys(config.guildConfig) }, "Watching guilds");
+    if (config.discordMessageContent) startDreams(getDb(), c, memory);
     await registerWikiSyncCommands(c).catch((err) => logger.error({ err }, "failed to register wiki-sync commands"));
     await announceInterruptedApprovals(serverActionsDeps, interruptedApprovals);
     await sweepExpiredApprovals(serverActionsDeps);

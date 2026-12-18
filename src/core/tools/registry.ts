@@ -36,7 +36,7 @@ const AUTO_MOD_ONLY_TOOLS = new Set(["timeout_member", "delete_user_messages", "
  *  trigger and prompt lines, not just chat access. */
 const MODERATION_MODULE_TOOLS = new Set(["list_automod_rules", "search_audit_log"]);
 const AUTOMOD_EXCLUDED = new Set([
-  "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
+  "search_discussions", "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
 ]);
 const EXA_TOOLS = new Set(["web_search", "fetch_url_content"]);
 const GRAFANA_TOOLS = new Set(["search_logs", "get_trace"]);

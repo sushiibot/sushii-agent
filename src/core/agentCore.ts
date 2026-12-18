@@ -167,7 +167,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     const notebook: Notebook | undefined = key ? {
       key, private: isPrivate, scan: !!turn.serverScan, authored: turn.authoredText,
       editable: isPrivate ? isOwner : (authorized || !!turn.initiator.isModerator),
-      previous: recentRecall.get(recallId), included: [], hasContext: false, confirm: session.hosts.discord?.confirmServerMemory,
+      previous: recentRecall.get(recallId), included: [], hasContext: false, save: session.hosts.discord?.saveServerMemory, confirm: session.hosts.discord?.confirmServerMemory,
     } : undefined;
     let memoryBlock: string | undefined;
     if (notebook && !turn.serverScan && (!notebook.private || notebook.editable)) {
