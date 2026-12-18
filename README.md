@@ -194,7 +194,7 @@ The bot never automatically builds member profiles or saves a diary of moderator
   skips incomplete discussions and existing titles, and posts the linked note with Undo.
   Normal searches do not create memories. Operators can separately run the
   [historical review](scripts/history/README.md) to consolidate past decisions, practices and open questions into searchable notes.
-  History entries stay out of automatic recall. Ask “Search historical notes for appeals
+  Historical note bodies stay out of automatic recall. Ask “Search historical notes for appeals
   and show the original discussions.”
 - Ask “Find the earlier translation discussions, including older threads. Who agreed and
   what changed? Link the original messages.” The bot can group recent matches by thread,
@@ -210,11 +210,30 @@ The bot never automatically builds member profiles or saves a diary of moderator
   detailed” or “forget style”. This never influences a guild conversation. Slack and Buzz
   have no shared edit approval interface, so their shared notes are read-only.
 
-The memory tool offers inspect, read (title, search or list), write and delete. Overview
-is pinned. Small notebooks include the full set within the character budget. Larger ones use
-a temporary SQLite FTS5 index to select related notes. Up to five notes and the server
-directory travel as quoted user data outside the system prompt and transcript. Automated
-moderation receives none of this memory.
+The agent sees a virtual Markdown notebook under `/memory/` for the current server.
+The harness generates a short `INDEX.md` preview from note paths, prioritizing topic
+matches. `OVERVIEW.md` is pinned and `DIRECTORY.md` contains the server directory.
+Up to five active notes and the directory travel with the index as quoted user data
+outside the system prompt and transcript. Automatic moderation receives none of it.
+The paths are logical names. No model-provided string becomes a host filesystem path.
+
+The `memory` tool supports these actions.
+
+- `list` browses folders or the full catalog. `search` ranks matches using temporary
+  SQLite FTS5 and returns paths and short excerpts. Use the returned `nextOffset`
+  to continue. `read` opens a path, including the complete generated index.
+- `write` saves a note by title or by path, for example `/memory/workflows/Intake.md`.
+  Other writable folders are `conventions/`, `decisions/` and `terminology/`.
+  `edit` replaces one unique exact passage after confirmation. `delete` asks for
+  confirmation. Historical files can be read or forgotten. Record corrections in
+  active notes to preserve the original evidence.
+- `inspect` distinguishes automatic injection from files explicitly opened on
+  this turn and the previous one. Seeing a filename in the index does not count
+  as opening the note. Listing and search previews are not full reads.
+
+Existing notes need no migration. Titles starting with `Workflow · `, `Decision · `,
+`Term · ` and `History · ` map to their corresponding folders. Ordinary titles
+appear in `conventions/`. Copy paths from the index for titles containing slashes.
 
 Files live under `memory/` alongside the configured database. Protect the whole directory
 including the import marker with the same encrypted storage and backup controls as the DB.

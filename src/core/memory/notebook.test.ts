@@ -141,7 +141,7 @@ test("a follow-up can inspect the actual previous injection and cannot bring del
   book.authored = "appeals";
   const first = recallNotebook(store, book)!;
   expect(first).toContain("Use the form.");
-  expect(JSON.parse(first).omittedTitleCount).toBe(10);
+  expect(JSON.parse(first).index).toContain("/memory/conventions/Appeal process.md");
   recent.record("thread", book);
   expect(recent.get("other")).toBeUndefined();
   book.previous = recent.get("thread");
@@ -187,4 +187,97 @@ test("history remains searchable but never enters recall or follow-up context", 
   store.upsert(book.key, "Active", "Use Cedar for appeals.");
   expect(recallNotebook(store, book)).toContain("Cedar");
   expect(book.included).toEqual(["Active"]);
+});
+
+test("path index shows topics, search provides excerpts, read is recorded separately", async () => {
+  const title = "History · Appeals / review";
+  const path = "/memory/history/Appeals %2F review.md";
+  store.upsert(book.key, title, "Old Orchid workflow. Sources: msg:10/11");
+  store.upsert(book.key, "Workflow · Appeals", "Current review form.");
+  store.upsert(book.key, CORE_PROFILE_TITLE, "hidden");
+  store.upsert("discord:99", title, "Other server");
+  const preview = JSON.parse(recallNotebook(store, book)!);
+  expect(preview.index).toContain(path);
+  expect(preview.index).not.toContain(CORE_PROFILE_TITLE);
+  expect(preview.notes).toHaveLength(1);
+  expect(preview.notes[0].text).toBe("Current review form.");
+  expect(JSON.stringify(preview)).not.toContain("Orchid");
+  const search = JSON.parse((await memoryEntry.execute({ action: "search", path: "/memory/history/", query: "appeal" }, ctx)).content);
+  expect(search.results.map((r: { path: string }) => r.path)).toEqual([path]);
+  expect(search.results[0].snippet).toContain("Orchid");
+  const file = JSON.parse((await memoryEntry.execute({ action: "read", path }, ctx)).content);
+  expect(file.content).toBe("Old Orchid workflow. Sources: msg:10/11");
+  const recent = new RecentRecall();
+  recent.record("thread", book);
+  expect(recent.get("thread")?.openedPaths).toEqual([path]);
+  expect(recent.get("thread")?.injectedTitles).toEqual(["Workflow · Appeals"]);
+});
+
+test("a long catalog is bounded, paginated and searchable even for deep matches", async () => {
+  const title = "History · Rare topic";
+  store.upsert(book.key, title, "Narcissus");
+  for (let i = 0; i < 45; i++) store.upsert(book.key, "History · " + "Q".repeat(80) + i, "Example");
+  book.authored = "Narcissus";
+  const preview = JSON.parse(recallNotebook(store, book)!);
+  expect(preview.index.length).toBeLessThanOrEqual(1200);
+  expect(preview.index).toContain("Rare topic.md");
+  expect(preview.index).toContain("more");
+  const list = async (offset: number) => JSON.parse((await memoryEntry.execute({ action: "list", path: "/memory/history", offset }, ctx)).content);
+  const first = await list(0);
+  expect(first.total).toBe(46);
+  expect(first.nextOffset).toBe(12);
+  expect((await list(12)).results[0].path).not.toBe(first.results[0].path);
+  const read = async (offset: number) => JSON.parse((await memoryEntry.execute({ action: "read", path: "/memory/INDEX.md", offset }, ctx)).content);
+  const index = await read(0);
+  expect(index.nextOffset).toBe(4000);
+  expect((index.content + (await read(4000)).content).split("\n- ")).toHaveLength(47);
+});
+
+test("scoped writable files support exact literal edits, stale checks and confirmed deletion", async () => {
+  const path = "/memory/workflows/Appeals.md";
+  const title = "Workflow · Appeals";
+  book.confirm = async () => true;
+  const call = (args: Record<string, unknown>) => memoryEntry.execute({ path, ...args }, ctx);
+  await call({ action: "write", content: "Ask Team A. Then ask Team A." });
+  await call({ action: "edit", old_text: "Team A", new_text: "B" });
+  expect(store.read(book.key, title)?.content).toBe("Ask Team A. Then ask Team A.");
+  await call({ action: "edit", old_text: "Ask Team A.", new_text: "Review $&." });
+  expect(store.read(book.key, title)?.content).toBe("Review $&. Then ask Team A.");
+  book.confirm = async () => { store.upsert(book.key, title, "concurrent"); return true; };
+  await call({ action: "edit", old_text: "Team A", new_text: "Team B" });
+  expect(store.read(book.key, title)?.content).toBe("concurrent");
+  book.confirm = async () => true;
+  await call({ action: "delete" });
+  expect(store.read(book.key, title)).toBeNull();
+});
+
+test("no host, traversal, generated index, private or unverified file access", async () => {
+  let approvals = 0;
+  book.confirm = async () => { approvals++; return true; };
+  for (const path of ["/etc/passwd", "/memory/../other.md", "/memory/conventions/a/b.md",
+    "/memory/conventions/%2e%2e%2Fsecret.md", "/memory/conventions/__core_profile__.md",
+    "/memory/INDEX.md", "/memory/history/New.md", "/memory/workflows/..\\secret.md"]) {
+    await memoryEntry.execute({ action: "write", path, content: "test" }, ctx);
+  }
+  expect(approvals).toBe(0);
+  expect(store.count(book.key)).toBe(0);
+  store.upsert(book.key, "Active", "distinctive");
+  for (const patch of [{ private: true }, { scan: true }, {}]) {
+    ctx.notebook = { ...book, ...patch };
+    if (!Object.keys(patch).length) ctx.privacyUnverified = true;
+    const result = await memoryEntry.execute({ action: "read", path: "/memory/conventions/Active.md" }, ctx);
+    expect(result.content).not.toContain("distinctive");
+  }
+});
+
+test("matching filename and path agree, conflicting names fail closed, archive edits preserve evidence", async () => {
+  book.confirm = async () => true;
+  const path = "/memory/workflows/Intake.md";
+  await memoryEntry.execute({ ...proposal, path }, ctx);
+  expect(store.count(book.key)).toBe(0);
+  await memoryEntry.execute({ ...proposal, title: "Intake", path }, ctx);
+  expect(store.read(book.key, "Workflow · Intake")?.content).toBe(proposal.content);
+  store.upsert(book.key, "History · Intake", "Evidence");
+  await memoryEntry.execute({ action: "edit", path: "/memory/history/Intake.md", old_text: "Evidence", new_text: "Forged" }, ctx);
+  expect(store.read(book.key, "History · Intake")?.content).toBe("Evidence");
 });
