@@ -123,3 +123,28 @@ describe("createSummarizeFoldCompactor", () => {
     expect(out.messages).toBe(messages);
   });
 });
+
+test("a large transcript with fewer than ten turns still folds to leave headroom", async () => {
+  const messages = [bulky("user", "first"), bulky("assistant", "reply"), bulky("user", "last")];
+  const compactor = createSummarizeFoldCompactor({ summarize: async () => "summary" });
+  const result = await compactor.maybeCompact({ messages, contextLimit: 300 });
+  expect(result.compacted).toBe(true);
+  expect(result.messages.slice(1)).toEqual(messages.slice(-1));
+});
+
+test("never re-summarize only a previous summary alongside an oversized final turn", async () => {
+  const messages: ModelMessage[] = [{ role: "system", content: "earlier summary" }, bulky("user", "last")];
+  const compactor = createSummarizeFoldCompactor({ summarize: async () => { throw Error("should not run"); } });
+  const result = await compactor.maybeCompact({ messages, contextLimit: 100 });
+  expect(result.messages).toBe(messages);
+});
+
+test("failed, empty or larger summaries cannot replace stored history", async () => {
+  const messages = [bulky("user", "first"), bulky("user", "last")];
+  for (const summary of [null, "  ", "x".repeat(1000)]) {
+    const compactor = createSummarizeFoldCompactor({ summarize: async () => summary });
+    const result = await compactor.maybeCompact({ messages, contextLimit: 100 });
+    expect(result.compacted).toBe(false);
+    expect(result.messages).toBe(messages);
+  }
+});

@@ -24,7 +24,7 @@ export const searchLogsEntry: ToolEntry = {
         until: { type: "string", description: "End of the time range, ISO 8601." },
         service: { type: "string", description: "Which bot/service to search. Omit to search all. Also selects the Tempo trace query." },
         query: { type: "string", description: "Free-text substring to filter log lines on. Ignored when `logql` is given." },
-        logql: { type: "string", description: "Raw LogQL used verbatim, bypassing the service/query selector — for chained filters (`|= A |= B`), `!=`, `| json`, or rate/aggregation. `service` still drives the trace query." },
+        logql: { type: "string", description: "Raw LogQL (stream label: service_name) used verbatim, bypassing the service/query selector — for chained filters (`|= A |= B`), `!=`, `| json`, or rate/aggregation. `service` still drives the trace query." },
         include_traces: { type: "boolean", description: "Whether to also query Tempo for traces. Default true." },
       },
       required: ["since", "until"],
@@ -45,11 +45,11 @@ export const searchLogsEntry: ToolEntry = {
     const endMs = Date.parse(until);
     if (Number.isNaN(startMs) || Number.isNaN(endMs)) return { content: "since/until must be valid ISO 8601 timestamps." };
 
-    const logs = await queryLoki({ service, query, logql, startMs, endMs });
+    const logs = await queryLoki({ service, query, logql, startMs, endMs }, ctx.abortSignal);
     const parts = [`Logs ${since} to ${until}${service ? ` (${service})` : ""}:`, logs];
     if (includeTraces) {
       try {
-        const traces = await queryTempo(service, startMs, endMs);
+        const traces = await queryTempo(service, startMs, endMs, ctx.abortSignal);
         if (traces) parts.push("", "Traces:", traces);
       } catch (err) {
         parts.push("", `(trace lookup failed: ${err instanceof Error ? err.message : String(err)})`);
@@ -75,7 +75,7 @@ export const getTraceEntry: ToolEntry = {
     const denied = requireOwner(ctx);
     if (denied) return { content: denied };
     const traceId = input.trace_id as string;
-    const spans = await getTraceById(traceId);
+    const spans = await getTraceById(traceId, ctx.abortSignal);
     return { content: `Trace ${traceId}:\n${spans}` };
   },
 };

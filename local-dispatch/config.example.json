@@ -1,0 +1,11 @@
+{
+  "url": "wss://agent-mcp.sushii.bot/local-dispatch",
+  "tokenFile": "~/.config/sushii-local-dispatch/token",
+  "projects": {
+    "ansible": { "path": "~/github/ansible", "about": "Homelab Ansible, including pocato: Sonarr, Radarr, torrents and other media services", "worktree": false },
+    "sushii-agent": { "path": "~/sushii/sushii-agent", "about": "This Discord/Slack/buzz agent bot" },
+    "sushii": { "path": "~/sushii/sushii", "about": "Main sushii Discord bot" },
+    "sushii-ansible": { "path": "~/sushii/sushii-ansible", "about": "Deployments for all sushii services", "worktree": false },
+    "omakase": { "path": "~/sushii/omakase", "about": "Owner-only personal agent web app and gateway" }
+  }
+}

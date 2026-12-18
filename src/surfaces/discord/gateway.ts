@@ -1,5 +1,6 @@
 import {
   ChannelType,
+  GatewayIntentBits,
   Events,
   MessageFlags,
   type ButtonInteraction,
@@ -20,9 +21,10 @@ import { secrets } from "../../secrets.ts";
 import { getDb } from "../../db/index.ts";
 import { insertMessage, updateMessageContent, softDeleteMessage, deleteOldMessages } from "../../db/messages.ts";
 import { savePendingQuestion, loadPendingQuestion, deletePendingQuestion, deleteStalePendingQuestions } from "../../db/pendingQuestions.ts";
-import { buildMessageContent } from "../../utils/flattenMessage.ts";
+import { buildMessageContent, discordImageUrls } from "../../utils/flattenMessage.ts";
 import { isPrivateChannel } from "../../tools/channelUtils.ts";
 import { BEHAVIOR_INSTRUCTIONS, buildAutoModPromptSection, type AutoModTriggerContext } from "../../modules/moderation/prompt.ts";
+import { DEFAULT_NEW_MEMBER_THRESHOLD_DAYS, type AutoModScope } from "../../modules/moderation/enforcementGuard.ts";
 import { guildBehavior } from "./personas.ts";
 import { isAutoModEligible, checkAndSetAutoModCooldown } from "./autoModTrigger.ts";
 import { registerWikiSyncCommands, handleWikiSyncCommand, WIKI_SYNC_COMMAND_NAME } from "../../modules/wiki-sync/index.ts";
@@ -38,8 +40,9 @@ import { ToolProgressTracker, buildTextDisplayContainer } from "./delivery.ts";
 import { renderDiscordText } from "./render.ts";
 import { handleFeedbackButton, handleFeedbackModal } from "./feedback.ts";
 import { SCAN_QUERY, applyAutomodDecision } from "./approvals.ts";
+import { formatHistory, historyLine, recentContext, referencesPriorMessages } from "./history.ts";
 import { buildTriggerText, mentionsBot } from "./inbound.ts";
-import { STOP_BTN_PREFIX, ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX, FEEDBACK_MODAL_PREFIX, AUTOMOD_BTN_PREFIX, AUTOMOD_DEL_BTN_PREFIX } from "./buttonIds.ts";
+import { presentedPrompt, STOP_BTN_PREFIX, ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX, FEEDBACK_MODAL_PREFIX, AUTOMOD_BTN_PREFIX, AUTOMOD_DEL_BTN_PREFIX } from "./buttonIds.ts";
 import { SCREENING_IGNORE_PREFIX, handleScreeningAuditEntry, handleScreeningAutomod, handleScreeningDeletes, handleScreeningIgnore, screenDiscordMessage } from "./screening.ts";
 
 function behaviorFor(guildId: string): string {
@@ -51,9 +54,9 @@ const tracer = trace.getTracer("sushii-agent");
 
 const SURFACE = "discord" as const;
 const DEFAULT_THREAD_NAME = "sushii-agent investigation";
-const INTERSTITIAL_MAX_CHARS = 8000;
+const historyUnavailable = () => logger.warn("Discord history unavailable, continuing with saved conversation");
 const NO_MESSAGE_CONTENT_NOTE =
-  `Message text is unavailable right now for messages that don't mention you, so their "[empty message]" lines are blank text, not empty messages. Don't take moderation actions (timeout, ban, kick, delete) based on those messages; the moderator must state the reason. Don't update the server context until message text is available again.`;
+  `The Gateway message cache is partial. For missing context, try fetch_channel_messages once with the original source channel and message IDs. If Discord withholds text, ask for just the missing excerpt. Never infer a violation or update server context from blank results.`;
 
 function withContentNote(ref: ChannelRef): ChannelRef {
   return config.discordMessageContent ? ref : { ...ref, contextNote: NO_MESSAGE_CONTENT_NOTE };
@@ -130,63 +133,13 @@ async function isReplyToBot(message: Message, botId: string): Promise<boolean> {
   }
 }
 
-function formatMessageLine(m: Message): string {
-  const ts = Math.floor(m.createdTimestamp / 1000);
-  const botSuffix = m.author.bot ? " [bot]" : "";
-  return `t:${ts}:R u:${m.author.id} (${m.author.username}${botSuffix}): ${buildMessageContent(m)}`;
-}
-
-async function fetchThreadContext(thread: ThreadChannel, botId: string, limit = 100): Promise<string> {
-  const fetched = await thread.messages.fetch({ limit });
-  return [...fetched.values()]
-    .filter((m) => m.author.id !== botId)
-    .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
-    .map(formatMessageLine)
-    .join("\n");
-}
-
-async function fetchParentChannelContext(triggerMessage: Message, botId: string, limit = 20): Promise<string> {
-  if (triggerMessage.channel.isThread()) return "";
-  const fetched = await triggerMessage.channel.messages.fetch({ before: triggerMessage.id, limit });
-  return [...fetched.values()]
-    .filter((m) => m.author.id !== botId)
-    .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
-    .map(formatMessageLine)
-    .join("\n");
-}
-
-async function fetchInterstitialMessages(thread: ThreadChannel, botId: string, excludeIds: Set<string>, limit = 100): Promise<string> {
-  const fetched = await thread.messages.fetch({ limit });
-  const ordered = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  let lastBotIdx = -1;
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    if (ordered[i].author.id === botId) { lastBotIdx = i; break; }
-  }
-  if (lastBotIdx === -1) logger.warn({ threadId: thread.id, limit }, "no bot message within interstitial window, using full window");
-  const since = ordered.slice(lastBotIdx + 1).filter((m) => m.author.id !== botId && !excludeIds.has(m.id));
-  const lines = since.map(formatMessageLine);
-  let used = 0;
-  let startIdx = lines.length;
-  while (startIdx > 0 && used + lines[startIdx - 1].length + 1 <= INTERSTITIAL_MAX_CHARS) {
-    startIdx--;
-    used += lines[startIdx].length + 1;
-  }
-  if (startIdx === lines.length && lines.length > 0) {
-    startIdx = lines.length - 1;
-    lines[startIdx] = lines[startIdx].slice(0, INTERSTITIAL_MAX_CHARS);
-  }
-  const kept = lines.slice(startIdx);
-  if (startIdx > 0) kept.unshift(`[${startIdx} older message(s) omitted]`);
-  return kept.join("\n");
-}
-
 async function resolveOrCreateThread(message: Message): Promise<{ thread: ThreadChannel; isNew: boolean }> {
   if (message.channel.isThread()) return { thread: message.channel as ThreadChannel, isNew: false };
   const thread = await message.startThread({ name: DEFAULT_THREAD_NAME });
   return { thread, isNew: true };
 }
 
-function buildHosts(client: Client<true>, guildId: string): ToolHosts {
+function buildHosts(client: Client<true>, guildId: string, autoModScope?: AutoModScope): ToolHosts {
   const guildConfig = config.guildConfig[guildId];
   const mcp = config.sushiiMcpUrl && secrets.SUSHII_MCP_TOKEN ? new SushiMcpHost(config.sushiiMcpUrl, secrets.SUSHII_MCP_TOKEN, guildId) : undefined;
   // The read/search/list_files tools are host-gated on `fs`: expose them only for a guild whose
@@ -194,7 +147,7 @@ function buildHosts(client: Client<true>, guildId: string): ToolHosts {
   const wiki = wikiFor("discord", guildId);
   const fs = wiki?.reads ? createWikiFsHost(wiki.wikiId) : undefined;
   return {
-    discord: new DiscordHost(client, guildId, guildConfig),
+    discord: new DiscordHost(client, guildId, guildConfig, autoModScope),
     messageCache: new DiscordMessageCacheHost(getDb(), guildId, client),
     mcp,
     fs,
@@ -217,6 +170,7 @@ export interface DiscordSurfaceDeps {
 /** A paused automod approval, recovered when the amka:/amkd: button is clicked. In-memory only,
  *  matching the pre-cutover behavior (approvals did not survive a restart). */
 interface PendingApproval {
+  messageId: string;
   action: "automod-keyword-add" | "automod-keyword-delete";
   ruleId: string;
   ruleName: string;
@@ -233,13 +187,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   // Guilds whose first-run auto-scan has been attempted this process (success or failure), so a
   // failing scan is not retried on every mention.
   const scannedGuilds = new Set<string>();
-  // In-flight scans, so mentions arriving during a scan await the same one (and get its context)
-  // instead of racing ahead with empty awareness.
-  const scanningGuilds = new Map<string, Promise<void>>();
   const pendingApprovals = new Map<string, PendingApproval>();
   if (!config.discordMessageContent) {
     logger.info(
-      { disabled: ["message cache (non-mention)", "message edits", "wiki-sync discord sources", "server auto-scan", "screening", "auto-mod trigger", "thread context"] },
+      { disabled: ["message cache (non-mention)", "message edits", "wiki-sync discord sources", "server auto-scan", "screening", "auto-mod trigger"] },
       "DISCORD_MESSAGE_CONTENT is off: running without the MessageContent intent",
     );
   }
@@ -254,15 +205,20 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
 
   async function persistPending(conversation: ConversationRef, res: Awaited<ReturnType<AgentCore["handleInbound"]>>, thread: ThreadChannel): Promise<void> {
     if (res.status !== "paused") return;
+    const prompt = presentedPrompt(res.pending);
+    if (!prompt) throw new Error("Missing Discord prompt binding");
+    pendingApprovals.delete(conversation.conversationId);
     if (res.pending.kind === "question") {
       const { question, choices, authorizedResponder } = res.pending.payload;
-      savePendingQuestion({ threadId: conversation.conversationId, question, choices, triggeredByUserId: authorizedResponder.userId, createdAt: Date.now() });
+      savePendingQuestion({ threadId: conversation.conversationId, question, choices, triggeredByUserId: authorizedResponder.userId, createdAt: prompt.createdTimestamp, messageId: prompt.id });
     } else {
       // The rich approve/reject buttons were already sent by the core via session.presentInteraction;
       // hold the change details in memory so the amka:/amkd: handler can apply them (parity: this
       // state did not survive a restart before, and still does not).
+      deletePendingQuestion(conversation.conversationId);
       const p = res.pending.payload;
       pendingApprovals.set(conversation.conversationId, {
+        messageId: prompt.id,
         action: p.action,
         ruleId: p.platform.ruleId ?? "",
         ruleName: p.platform.ruleName ?? "",
@@ -341,11 +297,19 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     // Conversational entry gate: guild configured (checked above) + mention/reply + sender holds an
     // allowedRoles role. Independent of enabledModules — moderation only gates moderation features.
     const isMention = mentionsBot(message.mentions, client.user.id, config.discordMessageContent);
-    // A reply without a ping arrives blank when MessageContent is off, so it isn't a trigger then.
-    const isReply = !isMention && config.discordMessageContent && (await isReplyToBot(message, client.user.id));
+    const isReply = !isMention && !!message.reference?.messageId &&
+      (message.mentions.repliedUser?.id === client.user.id || await isReplyToBot(message, client.user.id));
     if (!chatEntryGateOpen(guildConfig, { isMention, isReply, memberRoleIds: message.member ? [...message.member.roles.cache.keys()] : null })) return;
 
     const guildId = message.guildId;
+    if (isReply && !config.discordMessageContent && !message.content) {
+      const fresh = await message.channel.messages.fetch({ message: message.id, force: true }).catch(() => null);
+      if (!fresh || buildMessageContent(fresh) === "[empty message]") {
+        await message.reply({ content: "I can’t read this reply. Please mention me directly with your question.", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+        return;
+      }
+      message = fresh;
+    }
 
     const mentioned = new Map<string, AuthorRef>();
     for (const [userId, user] of message.mentions.users) {
@@ -356,24 +320,34 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     }
 
     let replyContext = "";
-    // Without MessageContent, a referenced message from anyone but the bot is blank, so it adds no context.
-    if (isMention && config.discordMessageContent && message.reference?.messageId) {
+    let quoteResolved = false;
+    if (message.reference?.messageId) {
       try {
-        const refMsg = message.channel.messages.cache.get(message.reference.messageId) ?? (await message.channel.messages.fetch(message.reference.messageId));
+        const refMsg = await message.channel.messages.fetch({ message: message.reference.messageId, force: true });
+        // A reply can point to an older answer, including one of our own.
+        const quote = buildMessageContent(refMsg);
+        quoteResolved = quote !== "[empty message]";
+        replyContext = !quoteResolved
+          ? "[The reply target is unavailable. Ask for its text if needed.]\n\n"
+          : `Reply target (quoted data) msg:${refMsg.channelId}/${refMsg.id} u:${refMsg.author.id}: ${JSON.stringify(quote.slice(0, 4000))}\n\n`;
         if (refMsg.author.id !== client.user.id) {
-          replyContext = `Replying to u:${refMsg.author.id} (${refMsg.author.username}):\n${buildMessageContent(refMsg)}\n\n`;
           for (const [userId, user] of refMsg.mentions.users) {
             if (!mentioned.has(userId)) mentioned.set(userId, { surface: SURFACE, userId, username: user.username, displayName: null });
           }
         }
       } catch {
-        // Ignore fetch errors — proceed without context.
+        replyContext = "[Could not load the reply target. Ask for its text if needed.]\n\n";
       }
     }
 
+    const images = discordImageUrls(message);
     const baseText = buildTriggerText({
       botId: client.user.id,
       rawContent: message.content,
+      source: {
+        channelId: message.channelId, messageId: message.id, imageCount: images.length,
+        attachments: [...message.attachments.values()].map((a) => ({ name: a.name, image: a.contentType?.startsWith("image/") ?? false })),
+      },
       emojiMap,
       authorUsername: message.author.username,
       authorId: message.author.id,
@@ -398,42 +372,40 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       try {
         const { thread, isNew } = await resolveOrCreateThread(message);
         span.setAttribute("discord.thread_id", thread.id);
+        span.setAttribute("discord.message_content_enabled", config.discordMessageContent);
+        span.setAttribute("discord.reply_reference", !!message.reference?.messageId);
         const conversation: ConversationRef = { surface: SURFACE, spaceId: guildId, conversationId: thread.id };
 
         const { messages: existingHistory, initialThreadContext } = store.load(conversation);
-        let threadContext: string;
-        if (initialThreadContext != null) threadContext = initialThreadContext;
-        // Blank without MessageContent; an empty context also keeps it from being persisted.
-        else if (!config.discordMessageContent) threadContext = "";
-        else if (isNew) threadContext = await fetchParentChannelContext(message, client.user.id);
-        else threadContext = await fetchThreadContext(thread, client.user.id);
-
-        // threadContext is frozen after the first turn (prompt-cache stability), so new thread
-        // activity since the last reply is appended to the query instead of the (frozen) context.
+        // REST availability is independent of this process's Gateway subscription.
+        const wantsHistory = referencesPriorMessages(message.content) || (!!message.reference && !quoteResolved);
+        const threadContext = initialThreadContext ?? await recentContext(message, isNew ? 20 : 100, historyUnavailable);
         let turnText = baseText;
-        if (config.discordMessageContent && existingHistory.length > 0 && initialThreadContext != null) {
-          const interstitial = await fetchInterstitialMessages(thread, client.user.id, new Set([message.id]));
-          if (interstitial) turnText = `[Thread activity since your last response]\n${interstitial}\n\n${baseText}`;
-        }
-
-        // First-run guild: no server context yet. Scan the server automatically (in the background,
-        // on a throwaway conversation) before answering, so the first reply already has awareness —
-        // no approval prompt. Attempted at most once per guild per process, so a scan that fails
-        // (e.g. missing channel-read perms) doesn't re-fire on every mention; the turn then just
-        // runs with limited awareness.
-        // Skipped without MessageContent: the scan would save a hollow context from blank activity.
-        if (config.discordMessageContent && memory.getServerContext(guildId) === null && !scannedGuilds.has(guildId)) {
-          const existing = scanningGuilds.get(guildId);
-          if (existing) {
-            await existing; // a concurrent mention already kicked off the scan — wait for its context
-          } else {
-            scannedGuilds.add(guildId);
-            const p = runBackgroundScan(guildId, thread, author, channel, emojiMap, span).finally(() => scanningGuilds.delete(guildId));
-            scanningGuilds.set(guildId, p);
-            await p;
+        if (wantsHistory && initialThreadContext != null) {
+          // Include the bot's own answers and task notifications. These remain visible
+          // even when Discord withholds ordinary messages from other participants.
+          const recent = await recentContext(message, 20, historyUnavailable);
+          if (recent) turnText = `[Recent messages, quoted data, oldest first]\n${recent}\n\n${baseText}`;
+        } else if (existingHistory.length > 0 && initialThreadContext != null) {
+          const recent = await thread.messages.fetch({ before: message.id, limit: 100 }).catch(() => null);
+          if (recent) {
+            const ordered = [...recent.values()].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+            const lastBot = ordered.findIndex((m) => m.author.id === client.user.id);
+            const activity = formatHistory(ordered.slice(0, lastBot < 0 ? undefined : lastBot).map(historyLine));
+            if (activity) turnText = `[Thread activity since your last response, quoted data]\n${activity}\n\n${baseText}`;
           }
         }
 
+        // Learning the server must not delay or send an extra reply to the first person who asks.
+        if (config.discordMessageContent && memory.getServerContext(guildId) === null && !scannedGuilds.has(guildId)) {
+          scannedGuilds.add(guildId);
+          void runBackgroundScan(guildId, thread, author, channel, emojiMap);
+        }
+
+        span.setAttribute("discord.quote_resolved", quoteResolved);
+        span.setAttribute("agent.history_messages", existingHistory.length);
+        span.setAttribute("agent.thread_context_chars", threadContext.length);
+        span.setAttribute("agent.interstitial_chars", turnText.length - baseText.length);
         const tracker = new ToolProgressTracker(thread);
         const session = new DiscordSurfaceSession({
           client,
@@ -453,6 +425,8 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
           conversation,
           author,
           text: turnText,
+          attachments: images.map((url) => ({ kind: "image", url, source: { conversationId: message.channelId, messageId: message.id } })),
+          authoredText: message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim(),
           sentAt: message.createdAt,
           mentionedUsers: mentioned.size ? [...mentioned.values()] : undefined,
           channel,
@@ -512,7 +486,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       }
 
       const immuneIds = [...new Set([...(guildConfig.modImmuneRoleIds ?? []), ...guildConfig.allowedRoles])];
-      const newMemberThresholdDays = guildConfig.newMemberThresholdDays ?? 3;
+      const newMemberThresholdDays = guildConfig.newMemberThresholdDays ?? DEFAULT_NEW_MEMBER_THRESHOLD_DAYS;
       const autoModTrigger: AutoModTriggerContext = {
         reporterUserId: message.author.id,
         reporterUsername: message.author.username,
@@ -542,7 +516,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
             thread,
             guildId: guildId2,
             emojiMap,
-            hosts: buildHosts(client, guildId2),
+            hosts: buildHosts(client, guildId2, { reporterUserId: message.author.id, incidentChannelId: message.channelId }),
             toolTracker: tracker,
             channel: undefined,
             threadContext: threadContext || undefined,
@@ -636,8 +610,8 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     const choiceIndex = parseInt(indexStr, 10);
 
     const pending = loadPendingQuestion(threadId);
-    if (!pending || isNaN(choiceIndex) || choiceIndex < 0 || choiceIndex >= pending.choices.length) {
-      await interaction.reply({ content: "This question has expired — the bot was restarted. Please re-ask your query.", flags: MessageFlags.Ephemeral });
+    if (!pending || pending.messageId !== interaction.message.id || interaction.channelId !== threadId || isNaN(choiceIndex) || choiceIndex < 0 || choiceIndex >= pending.choices.length) {
+      await interaction.reply({ content: "This question expired or was replaced. Use the latest question in this thread.", flags: MessageFlags.Ephemeral });
       return;
     }
     if (interaction.user.id !== pending.triggeredByUserId) {
@@ -687,7 +661,6 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     author: AuthorRef,
     channel: ChannelRef,
     emojiMap: Record<string, string>,
-    span: Span,
   ): Promise<void> {
     try {
       const scanConv: ConversationRef = { surface: SURFACE, spaceId: guildId, conversationId: `__scan__${thread.id}` };
@@ -696,8 +669,9 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         client, thread, guildId, emojiMap, hosts: buildHosts(client, guildId), toolTracker: scanTracker,
         attachFeedback: false, channel, behavior: behaviorFor(guildId),
       });
-      const scanInbound: InboundMessage = { conversation: scanConv, author, text: SCAN_QUERY, channel };
-      await runThroughCore(scanConv, thread, scanTracker, span, () => core.handleInbound(scanInbound, scanSession));
+      const scanInbound: InboundMessage = { conversation: scanConv, author, text: SCAN_QUERY, serverScan: true, channel };
+      const result = await core.handleInbound(scanInbound, scanSession);
+      if (result.status === "error") logger.warn({ guildId }, "initial server scan failed");
     } catch (err) {
       logger.warn({ err, guildId }, "background server scan failed (answering with limited awareness)");
     }
@@ -713,8 +687,9 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     const decision = rest.slice(lastColon + 1); // "approve" | "reject"
 
     const pending = pendingApprovals.get(threadId);
-    if (!pending) {
-      await interaction.reply({ content: `This approval has expired — the bot was restarted. Please re-ask the agent to ${isAdd ? "add" : "remove"} the keyword.`, flags: MessageFlags.Ephemeral });
+    if (!pending || pending.messageId !== interaction.message.id || interaction.channelId !== threadId ||
+        (decision !== "approve" && decision !== "reject") || isAdd !== (pending.action === "automod-keyword-add")) {
+      await interaction.reply({ content: `This approval expired or was replaced. Please re-ask the agent to ${isAdd ? "add" : "remove"} the keyword.`, flags: MessageFlags.Ephemeral });
       return;
     }
     if (interaction.user.id !== pending.triggeredByUserId) {
@@ -770,7 +745,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   client.on(Events.AutoModerationActionExecution, (execution) => handleScreeningAutomod(client, execution));
 
   client.once(Events.ClientReady, async (c) => {
-    logger.info({ tag: c.user.tag }, "Logged in");
+    logger.info({ tag: c.user.tag, messageContentRequested: c.options.intents.has(GatewayIntentBits.MessageContent) }, "Logged in");
     logger.info({ guilds: Object.keys(config.guildConfig) }, "Watching guilds");
     await registerWikiSyncCommands(c).catch((err) => logger.error({ err }, "failed to register wiki-sync commands"));
   });

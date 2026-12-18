@@ -6,7 +6,11 @@
 // that file's comment for the live-API-fallback split.
 import { makeURLSearchParams } from "@discordjs/rest";
 import {
+  ActionRowBuilder,
   AuditLogEvent,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType,
   ChannelType,
   ContainerBuilder,
   GuildVerificationLevel,
@@ -20,9 +24,17 @@ import {
 } from "discord.js";
 import { AutoModerationActionType, AutoModerationRuleTriggerType } from "discord-api-types/v10";
 import type { GuildConfig } from "../../../guildConfig.ts";
-import { collectComponentImageUrls } from "../../../utils/flattenMessage.ts";
+import { discordImageUrls } from "../../../utils/flattenMessage.ts";
 import { renderDiscordText } from "../render.ts";
 import "../../../core/tools/hosts.ts";
+import "../../../core/tools/discord/enforcement.ts";
+import {
+  DEFAULT_NEW_MEMBER_THRESHOLD_DAYS,
+  memberRefusal,
+  scopeRefusal,
+  type AutoModScope,
+  type ViolationSeverity,
+} from "../../../modules/moderation/enforcementGuard.ts";
 import type {
   AutomodActionInfo,
   DiscordAuditLogEntry,
@@ -38,6 +50,7 @@ import type {
   DiscordRoleInfo,
   DiscordSendAlertResult,
   DiscordTimeoutResult,
+  LocalTaskApproval,
 } from "../../../core/tools/hosts.ts";
 
 const SUPPORTED_AUTOMOD_TRIGGER_TYPES = [
@@ -148,7 +161,59 @@ export class DiscordHost {
     private readonly client: Client<true>,
     private readonly guildId: string,
     private readonly guildConfig: GuildConfig | undefined,
+    private readonly autoModScope?: AutoModScope,
   ) {}
+
+  async confirmLocalTask(request: LocalTaskApproval): Promise<boolean> {
+    const { ownerId, conversationId, project, title, prompt, signal } = request;
+    if (signal?.aborted) return false;
+    const nonce = crypto.randomUUID();
+    const approve = `local:approve:${nonce}`;
+    const reject = `local:reject:${nonce}`;
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(approve).setLabel("Approve local task").setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(reject).setLabel("Reject").setStyle(ButtonStyle.Secondary),
+    );
+    // Keep the prompt out of the originating thread, where other members could see it.
+    const message = await this.client.users.send(ownerId, {
+      content: [
+        "**Approve a full-access T3 Code task?** Review the attached project, title and exact prompt.",
+        `The final reply will be posted to <https://discord.com/channels/${this.guildId}/${conversationId}>.`,
+        "Approval expires in two minutes. An offline machine will run the task when it reconnects.",
+      ].join("\n"),
+      files: [{ attachment: Buffer.from(JSON.stringify({ project, title, prompt }, null, 2)), name: "local-task.json" }],
+      components: [row],
+      allowedMentions: { parse: [] },
+    });
+
+    const collector = message.createMessageComponentCollector({
+      componentType: ComponentType.Button,
+      time: 120_000,
+      max: 1,
+      filter: (button) => button.user.id === ownerId && (button.customId === approve || button.customId === reject),
+    });
+    const stop = () => collector.stop("cancelled");
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      const pending = collector.next.catch(() => null);
+      if (signal?.aborted) stop();
+      const button = await pending;
+      if (!button || signal?.aborted) {
+        await message.edit({ content: "Approval expired or cancelled. Nothing was queued.", components: [], attachments: [] }).catch(() => {});
+        return false;
+      }
+      const approved = button.customId === approve;
+      await button.update({
+        content: approved ? "You approved this local task." : "You rejected this local task.",
+        components: [],
+        attachments: [],
+      });
+      return approved && !signal?.aborted;
+    } finally {
+      signal?.removeEventListener("abort", stop);
+      collector.stop();
+    }
+  }
 
   private async fetchAutomodRule(ruleId: string): Promise<
     { ruleId: string; ruleName: string; keywordFilter: string[]; regexPatterns: string[]; allowList: string[] } | { error: string }
@@ -193,7 +258,7 @@ export class DiscordHost {
     const toResult = (m: import("discord.js").Message): DiscordMessageResult => {
       let content = buildMessageContent(m);
       if (content === "[empty message]") {
-        content = "[no readable content — likely a bot embed or media attachment that cannot be retrieved via API]";
+        content = "[no readable content — Discord may have withheld this message. Do not infer its contents or repeat the same lookup.]";
       }
       return {
         discordId: m.id,
@@ -210,7 +275,7 @@ export class DiscordHost {
 
     try {
       if (args.messageId) {
-        const msg = await channel.messages.fetch(args.messageId);
+        const msg = await channel.messages.fetch({ message: args.messageId, force: true });
         return [toResult(msg)];
       }
       const limit = Math.min(Math.max(args.limit ?? 10, 1), 100);
@@ -557,9 +622,37 @@ export class DiscordHost {
     };
   }
 
+  async checkEnforcement(args: { userId: string; channelId?: string; severity: ViolationSeverity }): Promise<string | null> {
+    const outOfScope = scopeRefusal(this.autoModScope, args);
+    if (outOfScope) return outOfScope;
+    const moderation = this.getModerationConfig();
+    if (!moderation) return "Guild not configured";
+
+    let member;
+    try {
+      const guild = this.client.guilds.cache.get(this.guildId) ?? await this.client.guilds.fetch(this.guildId);
+      // A cached member can miss a recently granted immune role.
+      member = await guild.members.fetch({ user: args.userId, force: true });
+    } catch {
+      return `Cannot action u:${args.userId} — they left the server or could not be fetched, so immunity can't be checked. Send alert instead.`;
+    }
+
+    return memberRefusal({
+      userId: args.userId,
+      roleIds: [...member.roles.cache.keys()],
+      joinedAt: member.joinedTimestamp,
+      immuneRoleIds: moderation.modImmuneRoleIds,
+      severity: args.severity,
+      newMemberThresholdDays: this.guildConfig?.newMemberThresholdDays ?? DEFAULT_NEW_MEMBER_THRESHOLD_DAYS,
+      now: Date.now(),
+    });
+  }
+
   async timeoutMember(args: {
     userId: string; durationMs: number; reason?: string; modImmuneRoleIds: string[]; dryRun?: boolean;
   }): Promise<DiscordTimeoutResult | { error: string }> {
+    const refusal = scopeRefusal(this.autoModScope, { userId: args.userId });
+    if (refusal) return { error: refusal };
     const durationMs = Math.min(Math.max(args.durationMs, 1000), MAX_TIMEOUT_MS);
 
     let guild;
@@ -603,6 +696,9 @@ export class DiscordHost {
   async deleteMemberMessages(args: {
     channelId: string; candidates: { id: string; content: string; createdAt: number }[]; dryRun?: boolean;
   }): Promise<DiscordDeleteMessagesResult | { error: string }> {
+    if (args.channelId !== this.autoModScope?.incidentChannelId) {
+      return { error: `Cannot delete messages in c:${args.channelId} — it is not the incident channel of this run.` };
+    }
     let channel: GuildTextBasedChannel;
     try {
       const fetched = await this.client.channels.fetch(args.channelId);
@@ -754,12 +850,9 @@ export class DiscordHost {
     try {
       const channel = await this.client.channels.fetch(source.channelId);
       if (!channel?.isTextBased()) return { error: `Channel ${source.channelId} is not a text channel` };
-      const message = await channel.messages.fetch(source.messageId);
-      const attachmentUrls = [...message.attachments.values()]
-        .filter((a) => a.contentType?.startsWith("image/"))
-        .map((a) => a.url);
-      const componentUrls = collectComponentImageUrls(message.components as Parameters<typeof collectComponentImageUrls>[0]);
-      return [...new Set([...attachmentUrls, ...componentUrls])];
+      if (channel.isDMBased() || channel.guildId !== this.guildId) return { error: "That message is outside this server." };
+      const message = await channel.messages.fetch({ message: source.messageId, force: true });
+      return discordImageUrls(message);
     } catch (err) {
       return { error: `Failed to fetch message: ${err}` };
     }

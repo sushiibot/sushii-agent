@@ -30,6 +30,7 @@ export const memoryEntry: ToolEntry = {
     const action = input.action as string;
     const spaceId = ctx.space.spaceId;
 
+    if (input.title === CORE_PROFILE_TITLE) return { content: "Reserved profile title." };
     if (action === "write") {
       const title = input.title as string | undefined;
       const content = input.content as string | undefined;
@@ -54,11 +55,11 @@ export const memoryEntry: ToolEntry = {
       return { content: `**${row.title}** (updated t:${Math.floor(row.updatedAt / 1000)}:R)\n${row.content}` };
     }
     if (query) {
-      const rows = ctx.memory.search(spaceId, query);
+      const rows = ctx.memory.search(spaceId, query).filter((row) => row.title !== CORE_PROFILE_TITLE);
       if (rows.length === 0) return { content: `No memories matched "${query}"` };
       return { content: rows.map((m) => `**${m.title}** (updated t:${Math.floor(m.updatedAt / 1000)}:R)\n${m.content}`).join("\n\n---\n\n") };
     }
-    const titles = ctx.memory.listTitles(spaceId);
+    const titles = ctx.memory.listTitles(spaceId).filter((t) => t !== CORE_PROFILE_TITLE);
     if (titles.length === 0) return { content: "(no memories)" };
     const rows = titles.map((t) => ctx.memory.read(spaceId, t)).filter((r) => r !== null);
     return { content: rows.map((m) => `**${m.title}** (updated t:${Math.floor(m.updatedAt / 1000)}:R)\n${m.content}`).join("\n\n---\n\n") };

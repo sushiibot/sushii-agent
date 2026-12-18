@@ -62,7 +62,7 @@ export class SqliteConversationStore implements ConversationStore {
       })
       .onConflictDoUpdate({
         target: conversations.threadId,
-        set: { messages, updatedAt: now },
+        set: { messages, initialThreadContext: data.initialThreadContext, updatedAt: now },
       })
       .run();
   }

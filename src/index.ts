@@ -5,6 +5,10 @@ import { initDb, closeDb, getDb } from "./db/index.ts";
 import { client } from "./discordClient.ts";
 import { config, requireDiscordBotToken } from "./config.ts";
 import { buildMcpHttpApp } from "./mcp/server/http.ts";
+import { LocalDispatchHub, setLocalDispatchHub } from "./localDispatch/hub.ts";
+import { LocalTaskStore } from "./localDispatch/store.ts";
+import { createLocalDispatchRoute, type LocalDispatchRoute } from "./localDispatch/route.ts";
+import { discordTaskNotifier } from "./localDispatch/discordNotifier.ts";
 import logger from "./logger.ts";
 import { secrets } from "./secrets.ts";
 import { openaiProvider } from "./agent/client.ts";
@@ -220,7 +224,23 @@ async function main() {
   // MCP clients hold a GET open for server-initiated notifications that this stateless,
   // per-request transport never sends — the default 10s idle timeout logs a warning on every
   // one of those. 60s just quiets that noise; nothing here relies on the connection outliving it.
-  const mcpServer = Bun.serve({ port: config.mcpBridgePort, fetch: mcpApp.fetch, idleTimeout: 60 });
+  let localDispatch: LocalDispatchRoute | undefined;
+  if (secrets.LOCAL_DISPATCH_TOKEN) {
+    const hub = new LocalDispatchHub(new LocalTaskStore(getDb()), discordTaskNotifier(client as Client<true>));
+    setLocalDispatchHub(hub);
+    localDispatch = createLocalDispatchRoute(hub, secrets.LOCAL_DISPATCH_TOKEN);
+  }
+  const mcpServer = Bun.serve({
+    port: config.mcpBridgePort,
+    idleTimeout: 60,
+    fetch(req, server) {
+      const routed = localDispatch?.handle(req, server);
+      if (routed === null) return undefined;
+      return routed ?? mcpApp.fetch(req, server);
+    },
+    websocket: localDispatch?.websocket ?? { message() {} },
+  });
+  if (localDispatch) logger.info("Local dispatch WebSocket route enabled");
   logger.info({ port: mcpServer.port }, "MCP bridge HTTP server listening");
 
   let shuttingDown = false;

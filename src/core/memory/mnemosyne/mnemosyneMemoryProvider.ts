@@ -1,7 +1,7 @@
 import type { MemoryProvider } from "../../contracts.ts";
 import { getLogger } from "../../../logger.ts";
 import { memoryBanks } from "../banks.ts";
-import { renderMemoryBlock, type RenderableMemory } from "./renderMemoryBlock.ts";
+import { renderMemoryBlock, type RenderableMemory } from "../renderMemoryBlock.ts";
 
 const defaultLogger = getLogger("core/memory/mnemosyne");
 

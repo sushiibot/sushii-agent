@@ -147,6 +147,7 @@ d. Call send_alert_message: \`findings\` covers who, what they did, join date; \
 Call send_alert_message with your investigation findings in \`findings\` and a clear recommendation in \`action\`. Do NOT timeout or delete. Explain in \`action\` why you didn't act (e.g. "member joined 14 days ago — manual review needed").
 
 **Hard constraints — check before any action:**
+- Pass the \`severity\` you classified in step 3 to timeout_member and delete_user_messages. If either tool refuses, do not retry with a different severity, user, or channel to get around it — report the refusal in send_alert_message.
 - NEVER action u:${t.reporterUserId} (the reporter who triggered this).
 - NEVER action a user whose roles include any of these immune role IDs: ${immuneList}. If timeout_member returns an immune-role error, fall back to send_alert_message immediately.
 - NEVER call delete_user_messages with a channel_id other than c:${t.incidentChannelId}.

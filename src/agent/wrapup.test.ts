@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { ModelMessage } from "ai";
 import {
+  EMPTY_ANSWER_NOTICE,
   buildBudgetWarning,
   buildLimitNote,
-  buildReasoningSalvage,
   buildToolSummaryFallback,
   extractSubmittedAnswer,
   pushAssistantTurn,
@@ -52,7 +52,7 @@ describe("pushAssistantTurn", () => {
       toolCalls: [{ toolName: "search_messages" }],
       response: { messages: responseMessages },
     });
-    expect(messages).toEqual([{ role: "assistant", content: "(no response)" }]);
+    expect(messages).toEqual([{ role: "assistant", content: EMPTY_ANSWER_NOTICE }]);
   });
 });
 
@@ -66,8 +66,8 @@ describe("buildToolSummaryFallback", () => {
     expect(text).not.toContain("search_messages, search_messages");
   });
 
-  test("omits the tool list rather than emitting a dangling colon", () => {
-    expect(buildToolSummaryFallback([], "iterations")).not.toContain("I ran");
+  test("omits the tool list when no tools were requested", () => {
+    expect(buildToolSummaryFallback([], "iterations")).not.toContain("I requested");
   });
 
   test("names the same cause as the limit note", () => {
@@ -130,30 +130,6 @@ describe("extractSubmittedAnswer", () => {
       { toolName: "submit_final_answer", input: JSON.stringify({ reason: "no text field" }) },
     ]);
     expect(text).toBe("");
-  });
-});
-
-describe("buildReasoningSalvage", () => {
-  test("wraps reasoning text with a disclaimer prefix", () => {
-    const text = buildReasoningSalvage("looked at u:123's messages, seems fine actually");
-    expect(text).toContain("raw, unreviewed investigation notes");
-    expect(text).toContain("looked at u:123's messages, seems fine actually");
-  });
-
-  test("never emits a Recommended action line", () => {
-    const text = buildReasoningSalvage("some notes about the case");
-    expect(text).not.toContain("Recommended action");
-  });
-
-  test("returns empty for blank reasoning", () => {
-    expect(buildReasoningSalvage("")).toBe("");
-    expect(buildReasoningSalvage("   \n ")).toBe("");
-  });
-
-  test("caps combined output length", () => {
-    const long = "x".repeat(10000);
-    const text = buildReasoningSalvage(long, 3500);
-    expect(text.length).toBeLessThanOrEqual(3500);
   });
 });
 

@@ -22,17 +22,13 @@ export const getUserModHistoryEntry: ToolEntry<"mcp"> = {
   requiresHosts: ["mcp"],
   async execute(input, ctx) {
     const userId = input.user_id as string;
-    try {
-      const cases = await ctx.mcp.getUserModHistory({
-        userId,
-        limit: input.limit as number | undefined,
-        beforeCaseId: input.before_case_id as string | undefined,
-      });
-      if (cases.length === 0) return { content: `Mod history for u:${userId}: (no cases found — this user has no recorded cases)` };
-      return { content: [`Mod history for u:${userId}:`, ...cases.map(formatModCaseLine)].join("\n") };
-    } catch (err) {
-      return { content: String(err) };
-    }
+    const cases = await ctx.mcp.getUserModHistory({
+      userId,
+      limit: input.limit as number | undefined,
+      beforeCaseId: input.before_case_id as string | undefined,
+    }, ctx.abortSignal);
+    if (cases.length === 0) return { content: `Mod history for u:${userId}: (no cases found — this user has no recorded cases)` };
+    return { content: [`Mod history for u:${userId}:`, ...cases.map(formatModCaseLine)].join("\n") };
   },
 };
 
@@ -50,20 +46,16 @@ export const getUserCrossServerBansEntry: ToolEntry<"mcp"> = {
   requiresHosts: ["mcp"],
   async execute(input, ctx) {
     const userId = input.user_id as string;
-    try {
-      const bans = await ctx.mcp.getUserCrossServerBans(userId);
-      if (bans.length === 0) return { content: `Cross-server bans for u:${userId}: (none found)` };
-      const lines = bans.map((b) => {
-        const name = b.lookupDetailsOptIn ? (b.guildName ?? "unknown") : "[redacted]";
-        const parts = [`  guild:${b.guildId} ${name} (${b.guildMembers} members) optIn:${b.lookupDetailsOptIn}`];
-        if (b.actionTime) parts.push(`    banned: t:${b.actionTime}`);
-        if (b.reason) parts.push(`    reason: ${b.reason}`);
-        return parts.join("\n");
-      });
-      return { content: [`Cross-server bans for u:${userId}:`, ...lines].join("\n") };
-    } catch (err) {
-      return { content: String(err) };
-    }
+    const bans = await ctx.mcp.getUserCrossServerBans(userId, ctx.abortSignal);
+    if (bans.length === 0) return { content: `Cross-server bans for u:${userId}: (none found)` };
+    const lines = bans.map((b) => {
+      const name = b.lookupDetailsOptIn ? (b.guildName ?? "unknown") : "[redacted]";
+      const parts = [`  guild:${b.guildId} ${name} (${b.guildMembers} members) optIn:${b.lookupDetailsOptIn}`];
+      if (b.lookupDetailsOptIn && b.actionTime) parts.push(`    banned: t:${Math.floor(b.actionTime / 1000)}`);
+      if (b.lookupDetailsOptIn && b.reason) parts.push(`    reason: ${b.reason}`);
+      return parts.join("\n");
+    });
+    return { content: [`Cross-server bans for u:${userId}:`, ...lines].join("\n") };
   },
 };
 
@@ -80,18 +72,14 @@ export const getGuildRecentCasesEntry: ToolEntry<"mcp"> = {
   },
   requiresHosts: ["mcp"],
   async execute(input, ctx) {
-    try {
-      const cases = await ctx.mcp.getGuildRecentCases(input.limit as number | undefined);
-      if (cases.length === 0) return { content: "(no recent cases found for this guild)" };
-      return {
-        content: [
-          "Guild's most recent cases — general server activity, not evidence about the user under investigation. Follow one up only if it connects to them; otherwise don't pivot to these users:",
-          ...cases.map(formatModCaseLine),
-        ].join("\n"),
-      };
-    } catch (err) {
-      return { content: String(err) };
-    }
+    const cases = await ctx.mcp.getGuildRecentCases(input.limit as number | undefined, ctx.abortSignal);
+    if (cases.length === 0) return { content: "(no recent cases found for this guild)" };
+    return {
+      content: [
+        "Guild's most recent cases — general server activity, not evidence about the user under investigation. Follow one up only if it connects to them; otherwise don't pivot to these users:",
+        ...cases.map(formatModCaseLine),
+      ].join("\n"),
+    };
   },
 };
 

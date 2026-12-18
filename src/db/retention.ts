@@ -21,6 +21,7 @@ export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = 
     purgeScreening(db, now, maxAgeMs);
     db.run("UPDATE screening_verdicts SET judged = NULL WHERE flagged = 0 AND judged IS NOT NULL");
     db.run("DELETE FROM conversations WHERE created_at <= ?", [now - maxAgeMs]);
+    db.run("DELETE FROM local_tasks WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM pending_questions WHERE created_at <= ?", [now - DAY_MS]);
   })();
 }

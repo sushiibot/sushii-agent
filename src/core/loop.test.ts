@@ -21,7 +21,7 @@ import type {
 
 // mock.module must replace "ai" before agentCore.ts's own `import { generateText } from "ai"`
 // binding resolves.
-type GenerateTextParams = { toolCalls?: unknown[] };
+type GenerateTextParams = Pick<Parameters<typeof import("ai").generateText>[0], "timeout" | "maxRetries" | "abortSignal" | "messages" | "tools" | "maxOutputTokens">;
 let respond: (call: number, params: GenerateTextParams) => Promise<unknown> = async () => ({
   text: "done",
   toolCalls: [],
@@ -190,6 +190,8 @@ describe("createAgentCore — queue-or-run arbitration", () => {
     release();
     const firstResult = await first;
     expect(firstResult.status).toBe("completed");
+    expect(callCount).toBe(2);
+    expect(JSON.stringify(deps.store.load().messages)).toContain("second");
   });
 });
 
@@ -602,3 +604,330 @@ describe("createAgentCore — reset_conversation", () => {
     expect(store.data.messages.length).toBeGreaterThan(0);
   });
 });
+
+describe("agent loop reliability", () => {
+  const usage = { inputTokens: 10, outputTokens: 2 };
+  const done = { text: "done", toolCalls: [], finishReason: "stop", usage, response: { messages: [{ role: "assistant", content: "done" }] } };
+  const call = (toolCallId: string, input: unknown = { id: "ok" }) => ({ type: "tool-call", toolCallId, toolName: "write", input });
+  const batch = (toolCalls: ReturnType<typeof call>[]) => ({
+    text: "", finishReason: "tool-calls", usage, toolCalls, response: { messages: [{ role: "assistant", content: toolCalls }] },
+  });
+  function writeTool(execute: ToolEntry<never>["execute"]): ToolRegistry {
+    const entry: ToolEntry<never> = {
+      name: "write",
+      definition: {
+        name: "write", description: "Write",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      requiresHosts: [],
+      execute,
+    };
+    return { resolve: () => [entry as ToolEntry<keyof ToolHosts>] };
+  }
+
+  test("cancellation aborts the in-flight provider request and is not reported as an error", async () => {
+    const { deps } = coreDeps();
+    const core = createAgentCore(deps);
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    respond = async (_, params) => {
+      started.resolve(params.abortSignal);
+      return new Promise((_, reject) => {
+        params.abortSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    };
+    const turn = core.handleInbound(inbound("u1"), fakeSession());
+    const signal = await started.promise;
+    expect(signal?.aborted).toBe(false);
+    expect(core.cancel(ref, author("u1"))).toEqual({ status: "cancelling" });
+    expect(signal?.aborted).toBe(true);
+    expect(await turn).toEqual({ status: "cancelled" });
+    expect(callCount).toBe(1);
+  });
+
+  test("a later model failure leaves the completed tool call and result together", async () => {
+    const tools = writeTool(async () => ({ content: "written" }));
+    const { deps, store } = coreDeps({ tools });
+    respond = async (n) => {
+      if (n === 1) return batch([call("1")]);
+      throw new Error("provider unavailable");
+    };
+    const result = await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(result.status).toBe("error");
+    expect(store.data.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+    expect(JSON.stringify(store.data.messages[2])).toContain("written");
+  });
+
+  test("a throwing interceptor blocks its call and preserves sibling results", async () => {
+    const writes: unknown[] = [];
+    const tools = writeTool(async ({ id }) => {
+      writes.push(id);
+      return { content: "written" };
+    });
+    const { deps, store } = coreDeps({
+      tools,
+      interceptors: { interceptTool: ({ input }) => {
+        if (input.id === "deny") throw new Error("policy secret");
+        return { block: false };
+      } },
+    });
+    respond = async (n) => n === 1 ? batch([call("1", { id: "deny" }), call("2")]) : done;
+    const result = await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(result.status).toBe("completed");
+    expect(writes).toEqual(["ok"]);
+    expect(JSON.stringify(store.data.messages)).not.toContain("policy secret");
+    expect(JSON.stringify(store.data.messages)).toContain("Policy check failed");
+  });
+
+  test("invalid inputs never execute and the SDK's error is replaced by one result per call", async () => {
+    const writes: unknown[] = [];
+    const tools = writeTool(async (input) => {
+      writes.push(input.id);
+      return { content: "written" };
+    });
+    const bad = { ...call("4"), invalid: true, dynamic: true };
+    const first = batch([call("1", null), call("2", { id: 5 }), call("3", {}), bad, call("5")]);
+    respond = async (n) => n === 1 ? {
+      ...first,
+      response: { messages: [...first.response.messages, { role: "tool", content: [{ toolCallId: "4", output: "SDK error" }] }] },
+    } : done;
+    const { deps, store } = coreDeps({ tools });
+    await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(writes).toEqual(["ok"]);
+    const results = store.data.messages.filter((m) => m.role === "tool");
+    expect(results).toHaveLength(1);
+    expect(results[0].content).toHaveLength(5);
+    expect(JSON.stringify(results)).not.toContain("SDK error");
+  });
+
+  test("repeated IDs cannot replay side effects or create ambiguous history", async () => {
+    let writes = 0;
+    const tools = writeTool(async () => ({ content: String(++writes) }));
+    respond = async (n) => n === 1 ? batch([call("1"), call("1")]) : done;
+    const { deps, store } = coreDeps({ tools });
+    await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(writes).toBe(0);
+    expect(store.data.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+
+  test("tool batches bound concurrency, preserve order and redact thrown errors", async () => {
+    let active = 0, peak = 0;
+    const tools = writeTool(async ({ id }) => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (id === "3") throw new Error("secret-credential");
+      return { content: String(id) };
+    });
+    const calls = Array.from({ length: 10 }, (_, i) => call(String(i), { id: String(i) }));
+    respond = async (n) => n === 1 ? batch(calls) : done;
+    const { deps, store } = coreDeps({ tools });
+    await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(peak).toBe(4);
+    const message = store.data.messages.find((m) => m.role === "tool");
+    expect(message?.content.map((p) => "toolCallId" in p && p.toolCallId)).toEqual(calls.map((c) => c.toolCallId));
+    expect(JSON.stringify(message)).not.toContain("secret-credential");
+  });
+
+  test("cancelling during interception blocks execution and suppresses wrap-up", async () => {
+    let writes = 0;
+    const tools = writeTool(async () => ({ content: String(++writes) }));
+    const { deps } = coreDeps({
+      tools,
+      interceptors: { interceptTool: async () => { core.cancel(ref, author("u1")); return { block: false }; } },
+    });
+    const core = createAgentCore({ ...deps, limits: { maxIterations: 1, contextRatio: 0.85 } });
+    respond = async () => batch([call("1")]);
+    expect(await core.handleInbound(inbound("u1"), fakeSession())).toEqual({ status: "cancelled" });
+    expect(writes).toBe(0);
+    expect(callCount).toBe(1);
+  });
+
+  for (const [finishReason, text] of [
+    ["stop", ""], ["stop", "  \n  "], ["stop", "---\n---"], ["length", ""], ["stop", "[Internal: note]"],
+  ]) {
+    test(`recovers a missing visible answer (${finishReason}, ${JSON.stringify(text)}) once without tools`, async () => {
+      const { deps, store } = coreDeps();
+      respond = async (n, params) => {
+        if (n === 1) return { ...done, text, finishReason, reasoningText: "private thoughts" };
+        expect(params.tools).toBeUndefined();
+        expect(params.maxOutputTokens).toBe(8192);
+        return done;
+      };
+      const result = await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+      expect(callCount).toBe(2);
+      expect(result).toMatchObject({
+        status: "completed",
+        reply: { segments: [{ kind: "text", text: "done" }], usage: { inputTokens: 20, outputTokens: 4 } },
+      });
+      expect(store.data.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+      expect(JSON.stringify(store.data.messages)).not.toContain("private thoughts");
+    });
+  }
+
+  test("a second unusable result yields a visible notice without executing unsolicited calls", async () => {
+    let writes = 0;
+    const tools = writeTool(async () => ({ content: String(++writes) }));
+    const { deps } = coreDeps({ tools });
+    respond = async (n) => n === 1 ? { ...done, text: "" } : batch([call("1")]);
+    const result = await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(callCount).toBe(2);
+    expect(writes).toBe(0);
+    expect(JSON.stringify(result)).toContain("Please try again");
+  });
+
+  test("a truncated reply warns the user and future turns", async () => {
+    respond = async (_, params) => {
+      expect(params.timeout).toBe(120_000);
+      expect(params.maxRetries).toBe(1);
+      return { ...done, text: "partial", finishReason: "length" };
+    };
+    const { deps, store } = coreDeps();
+    const result = await createAgentCore(deps).handleInbound(inbound("u1"), fakeSession());
+    expect(result).toMatchObject({ status: "completed", reply: { stoppedEarly: "length" } });
+    expect(JSON.stringify(result)).toContain("output limit");
+    expect(JSON.stringify(store.data.messages)).toContain("output limit");
+  });
+
+  test("forced wrap-up never publishes or stores private reasoning", async () => {
+    const { deps, store } = coreDeps();
+    respond = async (_, params) => {
+      expect(params.timeout).toBe(120_000);
+      expect(params.maxRetries).toBe(1);
+      return { ...done, text: "", reasoningText: "private thoughts" };
+    };
+    const core = createAgentCore({ ...deps, limits: { maxIterations: 0, contextRatio: 0.85 } });
+    const result = await core.handleInbound(inbound("u1"), fakeSession());
+    expect(callCount).toBe(2);
+    expect(JSON.stringify(result)).toContain("step limit");
+    expect(JSON.stringify([result, store.data.messages])).not.toContain("private thoughts");
+  });
+
+  test("cancellation during forced wrap-up suppresses delivery and retry", async () => {
+    const { deps } = coreDeps();
+    const core = createAgentCore({ ...deps, limits: { maxIterations: 0, contextRatio: 0.85 } });
+    respond = async () => {
+      core.cancel(ref, author("u1"));
+      return { ...done, text: "" };
+    };
+    expect(await core.handleInbound(inbound("u1"), fakeSession())).toEqual({ status: "cancelled" });
+    expect(callCount).toBe(1);
+  });
+});
+
+describe("context and delivery boundaries", () => {
+  test("quotes a reply target but only derives facts from the author's own words", async () => {
+    const { deps, store, hooks } = coreDeps();
+    let authored: string | undefined;
+    hooks.on("onTurnEnd", (ctx) => { authored = ctx.authoredText; });
+    const core = createAgentCore(deps);
+    await core.handleInbound({
+      ...inbound("u1", "other people's messages\nwhat does that mean?"),
+      authoredText: "what does that mean?",
+      replyTo: { author: author("u2"), text: "failed deploy" },
+    }, fakeSession());
+    expect(store.data.messages[0].content).toContain("failed deploy");
+    expect(authored).toBe("what does that mean?");
+  });
+
+  test("a follow-up during delivery runs with its own session after the first answer", async () => {
+    const { deps, store } = coreDeps();
+    const core = createAgentCore(deps);
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const first = core.handleInbound(inbound("u1"), fakeSession({
+      deliver: async () => { entered.resolve(); await finish.promise; return {}; },
+    }));
+    await entered.promise;
+    const deliver = mock(async () => ({}));
+    const second = core.handleInbound(inbound("u2", "what did you mean above?"), fakeSession({ deliver }));
+    finish.resolve();
+    expect((await first).status).toBe("completed");
+    expect((await second).status).toBe("completed");
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(store.data.messages).toHaveLength(4);
+  });
+
+  test("provider failures notify lifecycle hooks and identify unread messages", async () => {
+    const { deps, hooks } = coreDeps();
+    const core = createAgentCore(deps);
+    const error = mock(() => {});
+    const unread = mock(() => {});
+    hooks.on("onUndelivered", unread);
+    hooks.on("onTurnError", error);
+    respond = async () => {
+      await core.handleInbound(inbound("u1", "follow up"), fakeSession());
+      throw new Error("offline");
+    };
+    expect((await core.handleInbound(inbound("u1"), fakeSession())).status).toBe("error");
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(unread).toHaveBeenCalledTimes(1);
+  });
+});
+
+test("background server initialization never posts a response or starts memory extraction", async () => {
+  const { deps, hooks } = coreDeps();
+  const deliver = mock(async () => ({}));
+  const end = mock(() => {});
+  hooks.on("onTurnEnd", end);
+  const result = await createAgentCore(deps).handleInbound({ ...inbound("u1"), serverScan: true }, fakeSession({ deliver }));
+  expect(result.status).toBe("completed");
+  expect(deliver).not.toHaveBeenCalled();
+  expect(end).not.toHaveBeenCalled();
+});
+
+test("thread messages are quoted user data and remain separate from the system prompt", async () => {
+  const { deps, store } = coreDeps();
+  const captured: { role: string; content: unknown }[] = [];
+  respond = async (_, params) => {
+    captured.push(...(params.messages ?? []));
+    return { text: "ok", toolCalls: [], finishReason: "stop", response: { messages: [{ role: "assistant", content: "ok" }] } };
+  };
+  const threadContext = "quoted previous reply";
+  await createAgentCore(deps).handleInbound(inbound("u1", "above?"), fakeSession({ promptContext: () => ({ threadContext }) }));
+  expect(captured.find((m) => String(m.content).includes(threadContext))?.role).toBe("user");
+  expect(store.data.initialThreadContext).toBe(threadContext);
+  expect(JSON.stringify(store.data.messages)).not.toContain(threadContext);
+});
+
+test("captioned images reach the first model request without persisting URLs, and rejected vision falls back to text", async () => {
+  const { deps, store } = coreDeps();
+  const url = "https://cdn.discordapp.com/image.png?signature=temporary";
+  const attempts: string[] = [];
+  respond = async (call, params) => {
+    attempts.push(JSON.stringify(params.messages));
+    if (call === 1) throw Object.assign(new Error("image input unavailable"), { name: "AI_APICallError", statusCode: 400 });
+    return { text: "Image unavailable", toolCalls: [], finishReason: "stop", response: { messages: [{ role: "assistant", content: "Image unavailable" }] } };
+  };
+  const result = await createAgentCore(deps).handleInbound({ ...inbound("u1", "what is this?"), attachments: [{ kind: "image", url }] }, fakeSession());
+  expect(result.status).toBe("completed");
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toContain(url);
+  expect(attempts[1]).not.toContain(url);
+  expect(JSON.stringify(store.data)).not.toContain(url);
+});
+
+for (const wrapUp of [false, true]) {
+  test(`vision rejection falls back once during ${wrapUp ? "wrap-up" : "normal generation"}`, async () => {
+    const { deps } = coreDeps();
+    const url = "https://cdn.discordapp.com/test.png";
+    const attempts: string[] = [];
+    respond = async (call, params) => {
+      attempts.push(JSON.stringify(params.messages));
+      if (call === 1) {
+        const failure = wrapUp
+          ? { message: "Provider returned error", statusCode: 400, responseBody: '{"detail":"unsupported image input","private":"hidden"}' }
+          : { message: "No endpoints found that support image input", statusCode: 404 };
+        throw Object.assign(new Error(), failure, { name: "AI_APICallError" });
+      }
+      return { text: "Please paste the text.", toolCalls: [], finishReason: "stop", response: { messages: [{ role: "assistant", content: "Please paste the text." }] } };
+    };
+    const core = createAgentCore({ ...deps, limits: { maxIterations: wrapUp ? 0 : 3, contextRatio: 0.85 } });
+    const result = await core.handleInbound({ ...inbound("u1", "read it"), attachments: [{ kind: "image", url }] }, fakeSession());
+    expect(result.status).toBe("completed");
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toContain(url);
+    expect(attempts[1]).not.toContain(url);
+    expect(attempts[1]).not.toContain("hidden");
+    expect(attempts[1]).toContain("Do not request images again");
+  });
+}

@@ -1,6 +1,6 @@
 import { rm } from "node:fs/promises";
 import { SpanStatusCode } from "@opentelemetry/api";
-import { join } from "node:path";
+import { resolve } from "node:path";
 import { config } from "../../config.ts";
 import { getDb } from "../../db/index.ts";
 import { getLogger } from "../../logger.ts";
@@ -79,7 +79,7 @@ async function sweepSource(
     `wiki_sync.source ${source.surface}`,
     { attributes: { "wiki_sync.surface": source.surface, "wiki_sync.space_id": source.spaceId } },
     async (span) => {
-      const inboxDir = join(config.wikiSync.inboxDir, wikiId, source.surface, source.spaceId);
+      const inboxDir = resolve(config.wikiSync.inboxDir, wikiId, source.surface, source.spaceId);
       try {
         const messages = await ctx.messages.fetchUnprocessed(source.spaceId, watermark, until, config.wikiSync.maxMessagesPerSweep);
         span.setAttribute("wiki_sync.message_count", messages.length);

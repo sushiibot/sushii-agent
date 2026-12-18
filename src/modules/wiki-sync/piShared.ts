@@ -9,11 +9,13 @@ interface CatalogModel {
   id: string;
   contextWindow: number;
   image: boolean;
+  maxCompletionTokens?: number;
 }
 
 type RawCatalogEntry = {
   id: string;
   context_length?: number;
+  top_provider?: { max_completion_tokens?: number | null };
   architecture?: { input_modalities?: string[] };
 };
 
@@ -44,8 +46,9 @@ async function fetchCatalog(now: number): Promise<CatalogModel[]> {
   if (!res.ok) throw new Error(`OpenRouter models catalog returned ${res.status}`);
   const payload = (await res.json()) as { data?: RawCatalogEntry[] };
   const models = (payload.data ?? [])
-    .filter((m) => typeof m.id === "string" && (m.context_length ?? 0) > 0)
+    .filter((m) => typeof m.id === "string" && Number.isSafeInteger(m.context_length) && (m.context_length ?? 0) >= 4)
     .map((m) => ({
+      maxCompletionTokens: m.top_provider?.max_completion_tokens ?? undefined,
       id: m.id,
       contextWindow: m.context_length!,
       image: m.architecture?.input_modalities?.includes("image") === true,
@@ -66,12 +69,12 @@ export function clearOpenRouterCatalog(): void {
  * The model's real context window from OpenRouter's catalog: a max_tokens equal to the full window makes
  * every prompt overflow. Falls back to `fallback` when the catalog can't be read; an unknown window throws.
  */
-export async function resolveModelInfo(modelId: string, fallback: number): Promise<{ contextWindow: number; image: boolean; resolved: boolean }> {
+export async function resolveModelInfo(modelId: string, fallback: number): Promise<{ contextWindow: number; image: boolean; resolved: boolean; maxCompletionTokens?: number }> {
   try {
     const entry = (await openRouterCatalog()).find((m) => m.id === modelId);
     if (!entry) throw new Error(`model ${modelId} missing from the catalog`);
     log.info({ modelId, contextWindow: entry.contextWindow, image: entry.image }, "resolved model metadata from OpenRouter");
-    return { contextWindow: entry.contextWindow, image: entry.image, resolved: true };
+    return { contextWindow: entry.contextWindow, image: entry.image, resolved: true, maxCompletionTokens: entry.maxCompletionTokens };
   } catch (err) {
     if (!Number.isFinite(fallback) || fallback <= 0) {
       log.error({ modelId, err }, "cannot determine model context window; refusing to run without auto-compaction");
@@ -85,8 +88,10 @@ export async function resolveModelInfo(modelId: string, fallback: number): Promi
 /** A reply may use at most this share of the window: a cap as large as the window overflows on any prompt. */
 const MAX_OUTPUT_SHARE = 0.25;
 
-export function maxOutputTokensFor(contextWindow: number, budget: number): number {
-  return Math.min(budget, Math.floor(contextWindow * MAX_OUTPUT_SHARE));
+export function maxOutputTokensFor(contextWindow: number, budget: number, maxCompletionTokens?: number): number {
+  if (!Number.isSafeInteger(budget) || budget < 1) throw new Error("Invalid wiki output token budget");
+  const cap = maxCompletionTokens && Number.isSafeInteger(maxCompletionTokens) && maxCompletionTokens > 0 ? maxCompletionTokens : Infinity;
+  return Math.min(cap, budget, Math.floor(contextWindow * MAX_OUTPUT_SHARE));
 }
 
 /** Pi triggers compaction at `contextWindow - reserveTokens`; the trigger is capped at this share of the window. */

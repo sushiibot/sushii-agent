@@ -258,6 +258,30 @@ export const workspaceInbox = sqliteTable("workspace_inbox", {
   originConversationId: text("origin_conversation_id"),
 });
 
+const LOCAL_TASK_STATUSES = ["queued", "sent", "accepted", "completed", "failed", "needs_input"] as const;
+export type LocalTaskStatus = (typeof LOCAL_TASK_STATUSES)[number];
+
+/** Work handed to the owner's local T3 Code daemon. `prompt` holds conversation content, so it is
+ *  purged with the other retained content. */
+export const localTasks = sqliteTable(
+  "local_tasks",
+  {
+    id: text("id").primaryKey(),
+    project: text("project").notNull(),
+    title: text("title").notNull(),
+    prompt: text("prompt").notNull(),
+    status: text("status", { enum: LOCAL_TASK_STATUSES }).notNull(),
+    originSurface: text("origin_surface").notNull(),
+    originConversationId: text("origin_conversation_id").notNull(),
+    createdBy: text("created_by").notNull(),
+    threadId: text("thread_id"),
+    result: text("result"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [index("idx_local_tasks_status").on(table.status)],
+);
+
 export const kv = sqliteTable("kv", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),

@@ -81,6 +81,12 @@ function optional(name: string, defaultValue: string): string {
   return process.env[name] ?? defaultValue;
 }
 
+function positiveInt(name: string, fallback: number): number {
+  const value = Number(optional(name, String(fallback)));
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid positive integer in ${name}`);
+  return value;
+}
+
 function optionalPort(name: string, defaultValue: number): number {
   const raw = process.env[name];
   if (!raw) return defaultValue;
@@ -223,13 +229,13 @@ const loadedTeams = loadTeams();
 const derivedGuildConfig = teamGuildConfigs(loadedTeams);
 
 export const config: Config = {
-  openaiBaseUrl: optional("OPENAI_BASE_URL", "https://api.anthropic.com/v1"),
-  openaiModel: optional("OPENAI_MODEL", "claude-opus-4-6"),
+  openaiBaseUrl: optional("OPENAI_BASE_URL", "https://openrouter.ai/api/v1"),
+  openaiModel: optional("OPENAI_MODEL", "openai/gpt-6-luna"),
   // Model for the compaction summarize-fold. Runs over long histories, so a cheap model is ideal;
   // empty falls back to openaiModel.
   compactionModel: optional("COMPACTION_MODEL", ""),
   memoryDeriverEnabled: !["0", "false", "no"].includes(optional("MEMORY_DERIVER", "1").toLowerCase()),
-  openaiContextLimit: parseInt(optional("OPENAI_CONTEXT_LIMIT", "200000"), 10),
+  openaiContextLimit: positiveInt("OPENAI_CONTEXT_LIMIT", 200000),
   databasePath: optional("DATABASE_PATH", "./data/sushii-agent.db"),
   feedbackPath: optional("FEEDBACK_PATH", "./data/feedback"),
   guildConfig: derivedGuildConfig,
@@ -256,17 +262,14 @@ export const config: Config = {
     inboxDir: optional("WIKI_SYNC_INBOX_DIR", "./data/wiki-sync/inbox"),
     agentDir: optional("WIKI_SYNC_AGENT_DIR", "./data/wiki-sync/agent"),
     cronSchedule: optional("WIKI_SYNC_CRON_SCHEDULE", "0 9 * * *"),
-    maxMessagesPerSweep: parseInt(optional("WIKI_SYNC_MAX_MESSAGES_PER_SWEEP", "5000"), 10),
+    maxMessagesPerSweep: positiveInt("WIKI_SYNC_MAX_MESSAGES_PER_SWEEP", 5000),
     // deepseek/deepseek-v4.1-flash: vision-capable (input_modalities: text, image) on
     // OpenRouter -- pin this explicit versioned slug, not an unversioned -latest alias (e.g.
     // deepseek/deepseek-flash-latest), which floats to whatever's newest and could silently
     // change behavior underneath a fixed price/config.
     model: optional("WIKI_SYNC_MODEL", "deepseek/deepseek-v4.1-flash"),
-    // piSession.ts resolves the model's real context window from OpenRouter's catalog at
-    // session start, so this only takes effect if that lookup fails (catalog down/slow, or the
-    // model isn't listed) -- a sweep shouldn't hard-fail just because of that. 800k is a safe
-    // buffer under DeepSeek V4 Flash 0731's real ~1,048,576-token window at time of writing.
-    contextLimit: parseInt(optional("WIKI_SYNC_CONTEXT_LIMIT", "800000"), 10),
+    // Fallback for the default vision model if neither OpenRouter nor the Pi registry has metadata.
+    contextLimit: positiveInt("WIKI_SYNC_CONTEXT_LIMIT", 800000),
     // A real per-turn output cap, not the model's full completion ceiling -- pi-ai falls back to
     // this value as the request's max_tokens whenever a call doesn't set its own (see
     // clampMaxTokensToContext), and it also becomes compaction's reserveTokens. Setting it to the
@@ -274,6 +277,6 @@ export const config: Config = {
     // context window, so any non-empty prompt pushed prompt_tokens + max_tokens past the model's
     // real ceiling and got rejected before generating anything. 64k is generous for a wiki-edit
     // turn (markdown file writes) while leaving most of contextLimit for actual input.
-    maxOutputTokens: parseInt(optional("WIKI_SYNC_MAX_OUTPUT_TOKENS", "65536"), 10),
+    maxOutputTokens: positiveInt("WIKI_SYNC_MAX_OUTPUT_TOKENS", 65536),
   },
 };

@@ -22,6 +22,7 @@ import type {
 } from "../../core/contracts.ts";
 import { ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX } from "./buttonIds.ts";
 import { appendFeedbackButtons, buildComponentMessages, buildTextDisplayContainer, ToolProgressTracker } from "./delivery.ts";
+import { rememberPrompt } from "./buttonIds.ts";
 import { buildApprovalContainer } from "./approvals.ts";
 import { renderFooter } from "./footer.ts";
 import { DiscordPlatformRenderer } from "./render.ts";
@@ -102,15 +103,15 @@ export class DiscordSurfaceSession implements SurfaceSession {
   }
 
   async deliver(reply: AgentReply): Promise<{ messageId?: string }> {
-    await this.toolTracker?.reset();
+    if (!reply.interim) await this.toolTracker?.reset();
 
     const text = segmentsToText(reply.segments, this.renderer, this.guildId, this.emojiMap);
-    const footer = renderFooter(reply.usage, this.toolTracker ? [] : reply.toolTrace);
+    const footer = reply.interim ? "" : renderFooter(reply.usage, this.toolTracker ? [] : reply.toolTrace);
     const full = footer ? (text ? `${text}\n${footer}` : footer) : text;
     if (!full) return {};
 
     const componentMsgs: MessageCreateOptions[] = buildComponentMessages(full);
-    if (this.attachFeedback && !reply.stoppedEarly) {
+    if (!reply.interim && this.attachFeedback && !reply.stoppedEarly) {
       appendFeedbackButtons(componentMsgs, this.thread.id, FEEDBACK_BTN_PREFIX);
     }
 
@@ -137,12 +138,12 @@ export class DiscordSurfaceSession implements SurfaceSession {
       const container = new ContainerBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder({ content: this.renderer.renderText(question, { spaceId: this.guildId, emojiMap: this.emojiMap }) }))
         .addActionRowComponents(row);
-      await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      rememberPrompt(pending, await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } }));
       return;
     }
 
     const container = buildApprovalContainer(this.thread.id, pending.payload);
-    await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
+    rememberPrompt(pending, await this.thread.send({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } }));
   }
 
   isCancelled(): boolean {

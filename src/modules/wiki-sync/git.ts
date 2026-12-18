@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import simpleGit, { type SimpleGit } from "simple-git";
 import { gitEnv } from "../../childEnv.ts";
 import { config } from "../../config.ts";
@@ -19,8 +19,6 @@ export interface WikiRepo {
 
 interface GitAuth {
   env: Record<string, string>;
-  /** git config key/value pairs (e.g. http.extraHeader) applied both at clone time and after. */
-  configPairs: Array<[string, string]>;
 }
 
 // Wrapped in `timeout` rather than relying on ssh's own ConnectTimeout: verified directly
@@ -39,7 +37,7 @@ const SSH_COMMAND = `timeout 30 ssh -o StrictHostKeyChecking=accept-new -o Conne
  * ssh://  -- the private key is never read by this process; it's loaded into ssh-agent by the
  *            container entrypoint before this process starts (see docker-entrypoint.sh),
  *            specifically so the key never exists as a file this process's own filesystem
- *            tools could open (Pi's read/grep/find have no sandbox -- see piSession.ts). Only
+ *            tools could open. Only
  *            the agent socket is needed here.
  * https:// -- token passed via an http.extraHeader git config value, not embedded in the URL
  *            (repoUrl flows into notify.ts's commit-link derivation and gets logged; a
@@ -52,7 +50,7 @@ export function resolveGitAuth(repoUrl: string, httpsToken = secrets.WIKI_SYNC_H
     if (!process.env["SSH_AUTH_SOCK"]) {
       throw new Error("wiki-sync repo URL is ssh:// but no push key is loaded into ssh-agent (SSH_AUTH_SOCK not set)");
     }
-    return { env: { GIT_SSH_COMMAND: SSH_COMMAND }, configPairs: [] };
+    return { env: { GIT_SSH_COMMAND: SSH_COMMAND } };
   }
 
   if (scheme === "https:" || scheme === "http:") {
@@ -63,10 +61,25 @@ export function resolveGitAuth(repoUrl: string, httpsToken = secrets.WIKI_SYNC_H
     registerSecretValue(httpsToken);
     registerSecretValue(encoded);
     const authHeader = `Authorization: Basic ${encoded}`;
-    return { env: {}, configPairs: [["http.extraHeader", authHeader]] };
+    // Git clone --config persists headers in .git/config. Scope credentials to Git child
+    // processes and this remote instead, including the very first fetch.
+    return { env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.${repoUrl}.extraHeader`, GIT_CONFIG_VALUE_0: authHeader } };
   }
 
   throw new Error(`wiki-sync repo URL has an unsupported scheme: ${scheme}`);
+}
+
+/** Only permit the transport-specific settings we construct here. gitEnv strips inherited
+ * GIT_* overrides, and the SSH command is constant, independent of the repository URL. */
+export function wikiGit(baseDir: string, repoUrl: string, httpsToken?: string): SimpleGit {
+  const { env } = resolveGitAuth(repoUrl, httpsToken);
+  return simpleGit({
+    baseDir,
+    unsafe: {
+      allowUnsafeConfigEnvCount: env.GIT_CONFIG_COUNT === "1",
+      allowUnsafeSshCommand: env.GIT_SSH_COMMAND === SSH_COMMAND,
+    },
+  }).env(gitEnv(env));
 }
 
 function requireRepoUrl(): string {
@@ -78,29 +91,24 @@ function requireRepoUrl(): string {
 /** Clones the wiki repo for this guild if it doesn't exist locally yet, then pulls latest. */
 export async function openWikiRepo(guildId: string): Promise<WikiRepo> {
   const repoUrl = requireRepoUrl();
-  const auth = resolveGitAuth(repoUrl);
-  const dir = join(config.wikiSync.cloneDir, guildId);
+  const dir = resolve(join(config.wikiSync.cloneDir, guildId));
   await mkdir(dirname(dir), { recursive: true });
 
   const alreadyCloned = existsSync(join(dir, ".git"));
 
   if (!alreadyCloned) {
     logger.info({ guildId, dir }, "cloning wiki repo");
-    const cloneArgs = auth.configPairs.flatMap(([key, value]) => ["--config", `${key}=${value}`]);
-    await simpleGit({ baseDir: dirname(dir) })
-      .env(gitEnv(auth.env))
-      .clone(repoUrl, dir, cloneArgs);
+    await wikiGit(dirname(dir), repoUrl).clone(repoUrl, dir);
   }
 
-  const git = simpleGit({ baseDir: dir }).env(gitEnv(auth.env));
-
-  // Applied again even right after a fresh clone (redundant with the --config clone args, but
-  // cheap) so an existing checkout whose config predates a scheme/token change stays correct.
-  for (const [key, value] of auth.configPairs) {
-    await git.addConfig(key, value);
-  }
+  const git = wikiGit(dir, repoUrl);
 
   if (alreadyCloned) {
+    // Migrate dedicated checkouts created by the earlier persistent-header implementation.
+    if ((await git.getConfig("http.extraHeader", "local")).value) {
+      await git.raw(["config", "--local", "--unset-all", "http.extraHeader"]);
+    }
+    if (!(await git.status()).isClean()) throw new Error("Wiki checkout already has pending changes");
     logger.info({ guildId, dir }, "pulling wiki repo");
     await git.fetch();
     await git.reset(["--hard", "origin/HEAD"]);
@@ -122,4 +130,28 @@ export async function commitAndPush(repo: WikiRepo, message: string): Promise<st
   const result = await repo.git.commit(message);
   await repo.git.push("origin", "HEAD");
   return result.commit;
+}
+
+/**
+ * Each source shares the same dedicated clone, serialized by the sweep lock. A failed push
+ * can leave a local commit, and interrupted edits can leave new pages and staged files.
+ * Never let the next source publish those. Refuse a dirty starting tree before any mutation.
+ */
+export async function withCleanWikiCheckout<T>(
+  repo: WikiRepo,
+  run: () => Promise<T>,
+  pushed: () => boolean,
+): Promise<T> {
+  const { git } = repo;
+  if (!(await git.status()).isClean()) throw new Error("Wiki checkout already has pending changes");
+  const head = (await git.revparse(["HEAD"])).trim();
+  try {
+    const result = await run();
+    if (!(await git.status()).isClean()) throw new Error("Wiki session left uncommitted changes");
+    return result;
+  } catch (error) {
+    await git.reset(["--hard", pushed() ? "HEAD" : head]);
+    await git.clean("fd");
+    throw error;
+  }
 }

@@ -145,3 +145,25 @@ export function buildMessageContent(message: Message): string {
 
   return parts.join(" ") || "[empty message]";
 }
+
+/** Only fetch Discord-hosted images, including Discord's proxy for an external embed. */
+export function discordImageUrls(message: Message): string[] {
+  const urls = new Set<string>();
+  function add(value: string | null | undefined) {
+    if (!value) return;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && ["cdn.discordapp.com", "media.discordapp.net", "images-ext-1.discordapp.net", "images-ext-2.discordapp.net"].includes(url.host)) urls.add(value);
+    } catch { /* A malformed embed must not break the entire turn. */ }
+  }
+  for (const item of [message, ...message.messageSnapshots.values()]) {
+    for (const a of item.attachments.values()) {
+      if (a.contentType?.startsWith("image/") || (!a.contentType && isImageUrl(a.name))) add(a.url);
+    }
+    for (const embed of item.embeds) {
+      for (const image of [embed.image, embed.thumbnail]) add(image?.proxyURL ?? image?.url);
+    }
+    for (const url of collectComponentImageUrls(item.components as AnyComponent[])) add(url);
+  }
+  return [...urls].slice(0, 6);
+}

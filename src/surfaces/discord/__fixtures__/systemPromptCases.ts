@@ -23,7 +23,6 @@ export const PROMPT_CASES: Record<string, SystemPromptInputs> = {
     memoryCount: 2,
     memoryLimit: 100,
     emojiMap: { JennieLmao2: "<:JennieLmao2:1>", Kek: "<:Kek:2>" },
-    threadContext: "t:1 u:U9: hi",
     threadChannelId: "C1",
   },
   // First-run guild: serverContext === null (neutral not-yet-available section), empty memory, no emoji/thread.
@@ -48,7 +47,6 @@ export const PROMPT_CASES: Record<string, SystemPromptInputs> = {
     memoryCount: 1,
     memoryLimit: 100,
     emojiMap: { Kek: "<:Kek:2>" },
-    threadContext: "tc",
     threadChannelId: "T1",
     moduleExtras: [MODULE_EXTRA_SENTINEL],
   },

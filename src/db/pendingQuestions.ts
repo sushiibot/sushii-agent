@@ -4,6 +4,7 @@ import { pendingQuestions } from "./schema.ts";
 
 export interface PendingQuestionRecord {
   threadId: string;
+  messageId?: string;
   question: string;
   choices: string[];
   triggeredByUserId: string;
@@ -11,21 +12,24 @@ export interface PendingQuestionRecord {
 }
 
 function rowToRecord(row: typeof pendingQuestions.$inferSelect): PendingQuestionRecord {
+  // Older records used a bare array. They remain readable but cannot authorize
+  // a click because they have no binding to the Discord message that was sent.
+  const data = JSON.parse(row.choices) as string[] | { choices: string[]; messageId?: string };
   return {
     threadId: row.threadId,
+    messageId: Array.isArray(data) ? undefined : data.messageId,
     question: row.question,
-    choices: JSON.parse(row.choices) as string[],
+    choices: Array.isArray(data) ? data : data.choices,
     triggeredByUserId: row.triggeredByUserId,
     createdAt: row.createdAt,
   };
 }
 
-export function savePendingQuestion(record: PendingQuestionRecord): void {
-  const orm = getOrm();
+export function savePendingQuestion(record: PendingQuestionRecord, orm = getOrm()): void {
   const values = {
     threadId: record.threadId,
     question: record.question,
-    choices: JSON.stringify(record.choices),
+    choices: JSON.stringify({ choices: record.choices, messageId: record.messageId }),
     triggeredByUserId: record.triggeredByUserId,
     createdAt: record.createdAt,
   };
@@ -36,8 +40,7 @@ export function savePendingQuestion(record: PendingQuestionRecord): void {
     .run();
 }
 
-export function loadPendingQuestion(threadId: string): PendingQuestionRecord | null {
-  const orm = getOrm();
+export function loadPendingQuestion(threadId: string, orm = getOrm()): PendingQuestionRecord | null {
   const row = orm.select().from(pendingQuestions).where(eq(pendingQuestions.threadId, threadId)).get();
   return row ? rowToRecord(row) : null;
 }

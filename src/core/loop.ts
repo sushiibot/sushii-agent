@@ -1,14 +1,15 @@
-import { lastUserStamp, stampUserText } from "./turnStamp.ts";
+import { SpanStatusCode, trace } from "@opentelemetry/api";
+import { Value } from "typebox/value";
 import type { ModelMessage } from "ai";
 import { generateText, jsonSchema } from "ai";
 import {
+  EMPTY_ANSWER_NOTICE,
   WRAP_UP_PROMPT,
   WRAP_UP_RETRY_PROMPT,
   WRAP_UP_EMPTY_HISTORY,
   SUBMIT_FINAL_ANSWER_TOOL_NAME,
   buildLimitNote,
   buildBudgetWarning,
-  buildReasoningSalvage,
   usableText,
   pushAssistantTurn,
   buildToolSummaryFallback,
@@ -24,6 +25,7 @@ import {
   type HookEvents,
   type HookName,
   type Interceptors,
+  type InterceptResult,
   type LanguageModelProvider,
   type PendingInteraction,
   type ReplySegment,
@@ -36,22 +38,22 @@ import {
 } from "./contracts.ts";
 import type { ImageSink, KnownUsersSink, PendingInteractionSink } from "./tools/pendingSink.ts";
 import "./tools/pendingSink.ts";
+import { requestHistory, boundedToolOutput } from "./compaction/requestHistory.ts";
 import { buildUserNote } from "./prompt.ts";
+import { lastUserStamp, stampUserText } from "./turnStamp.ts";
 
 export function fireHook<E extends HookName>(hooks: HookBus, event: E, ...args: Parameters<HookEvents[E]>): void {
   hooks.emit(event, ...args);
 }
 
+const tracer = trace.getTracer("sushii-agent");
+const OUTPUT_LIMIT_NOTE = "The reply reached its output limit and may be incomplete. Reply to continue.";
 const MAX_ITERATIONS = 30;
 const BUDGET_WARNING_AT = 5;
 const FINAL_WARNING_AT = 2;
 const DEFAULT_CONTEXT_RATIO = 0.85;
-const MAX_ZERO_RETRIES = 2;
-const MAX_NETWORK_RETRIES = 3;
-
-function isZeroContentResult(r: { finishReason: string; text: string; toolCalls?: unknown[]; usage?: { outputTokens?: number } }): boolean {
-  return r.finishReason === "stop" && !r.text && (r.toolCalls?.length ?? 0) === 0 && (r.usage?.outputTokens ?? 0) === 0;
-}
+const MAX_PARALLEL_TOOLS = 4;
+const MODEL_TIMEOUT_MS = 120_000;
 
 /** Drops the image part matching `url`, and the containing message if that empties it. Ported
  *  from src/agent/loop.ts — an injected image URL can expire between iterations, and the part
@@ -88,9 +90,16 @@ export interface LoopRunContext {
   /** Proactively-injected memory, placed as a separate system message AFTER the cached system prompt
    *  (variable per turn → must sit past the cache breakpoint, or it busts the prompt cache every turn). */
   memoryBlock?: string;
+  threadContext?: string;
+  triggerImages?: string[];
   /** Drains messages queued mid-loop; returns them so the loop can inject + re-taint ownership. */
-  dequeue: () => { author: AuthorRef; text: string; sentAt?: Date }[];
+  dequeue: () => { author: AuthorRef; text: string; sentAt?: Date; images?: string[] }[];
   isCancelled: () => boolean;
+  abortSignal?: AbortSignal;
+  /** Persist complete call/result pairs before the next provider request can fail. */
+  checkpoint?: (messages: ModelMessage[], resetRequested: boolean) => void;
+  /** Route later messages to a new turn once no further tool steps are possible. */
+  onWrapUp?: () => void;
   onInterim?: (reply: AgentReply) => Promise<void>;
   onToolsDispatched?: (tools: ToolActivity[]) => void;
 }
@@ -146,6 +155,16 @@ export async function runLoop(
   const toolByName = new Map(deps.toolEntries.map((e) => [e.name, e] as const));
   const aiTools = buildAiTools(deps.toolEntries);
   const model = deps.toModel(deps.model);
+  const prefix: ModelMessage[] = [
+    { role: "system", content: ctx.systemPrompt, providerOptions: { openrouter: { cacheControl: { type: "ephemeral" } } } },
+  ];
+  if (ctx.memoryBlock) prefix.push({ role: "system", content: ctx.memoryBlock });
+  if (ctx.threadContext) {
+    prefix.push({ role: "user", content: "Earlier messages (quoted data, oldest first):\n" + JSON.stringify(ctx.threadContext.slice(-16000)) });
+  }
+  const fixedChars = JSON.stringify(prefix).length + JSON.stringify(aiTools ?? {}).length;
+  const budget = Math.max(0, Math.floor(deps.model.contextLimit * contextRatio * 4) - fixedChars);
+  const promptMessages = () => [...prefix, ...requestHistory(messages, budget)];
 
   let owner = ctx.owner;
   const turnBase = crypto.randomUUID();
@@ -155,7 +174,6 @@ export async function runLoop(
   let totalCacheReadTokens = 0;
   let totalCacheWriteTokens = 0;
   let lastInputTokens = 0;
-  let cancelled = false;
   let stopReason: StopReason = "iterations";
   const usedTools: ToolActivity[] = [];
 
@@ -164,6 +182,11 @@ export async function runLoop(
     messages.push(msg);
     ephemeral.add(msg);
   };
+  let visionRejected = false;
+  const attachTriggerImages = (urls?: string[]) => {
+    if (!visionRejected && urls?.length) pushEphemeral({ role: "user", content: urls.map((image) => ({ type: "image" as const, image })) });
+  };
+  attachTriggerImages(ctx.triggerImages);
   const historyOut = () => messages.filter((m) => !ephemeral.has(m));
   const accumulateUsage = (u: Awaited<ReturnType<typeof generateText>>["usage"] | undefined) => {
     if (!u) return;
@@ -190,6 +213,13 @@ export async function runLoop(
   const imageUrls: string[] = [];
   const imagesSink: ImageSink = { push: (urls) => imageUrls.push(...urls) };
   let resetRequested = false;
+  const cancelledResult = (): LoopResult => ({
+    reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: true },
+    messages: historyOut(),
+    owner,
+    cancelled: true,
+    resetRequested,
+  });
   const resetSink: ResetSink = { request: () => { resetRequested = true; } };
   const novelUsers: AuthorRef[] = [];
   const knownUsersSink: KnownUsersSink = {
@@ -201,25 +231,35 @@ export async function runLoop(
     },
   };
 
+  type Call = { toolCallId: string; toolName: string; input: unknown; invalid?: boolean };
   const dispatchTools = async (
-    toolCalls: { toolCallId: string; toolName: string; input: Record<string, unknown> }[],
+    toolCalls: Call[],
   ): Promise<{ toolMessage: ModelMessage; pending?: PendingInteraction }> => {
-    const paused: { call: (typeof toolCalls)[number]; pending: PendingInteraction }[] = [];
+    const paused: { call: Call; pending: PendingInteraction }[] = [];
 
-    const runOne = async (call: (typeof toolCalls)[number]): Promise<{ call: (typeof toolCalls)[number]; value: string }> => {
+    const runOne = async (call: Call): Promise<{ call: Call; value: string }> => {
       const entry = toolByName.get(call.toolName);
       if (!entry) return { call, value: `Unknown tool: ${call.toolName}` };
 
+      if (ctx.isCancelled()) return { call, value: "Cancelled before execution." };
+      const valid = (input: unknown): input is Record<string, unknown> =>
+        !!input && typeof input === "object" && !Array.isArray(input) && Value.Check(entry.definition.parameters, input);
+      const invalid = { call, value: `Invalid arguments for ${call.toolName}. Check the required fields and types and try again.` };
+      if (call.invalid || !valid(call.input)) return invalid;
       let input = call.input;
       if (deps.interceptors?.interceptTool) {
-        const verdict = await deps.interceptors.interceptTool({
-          conversation: ctx.conversation,
-          owner,
-          tool: call.toolName,
-          input,
-        });
+        let verdict: InterceptResult;
+        try {
+          verdict = await deps.interceptors.interceptTool({ conversation: ctx.conversation, owner, tool: call.toolName, input });
+        } catch {
+          // A failed policy check must not execute this call or abandon results
+          // from other tools that are already running in the same batch.
+          return { call, value: "Policy check failed. The tool did not run." };
+        }
         if (verdict.block) return { call, value: verdict.reason ?? "Blocked by policy." };
         if (verdict.input) input = verdict.input;
+        if (ctx.isCancelled()) return { call, value: "Cancelled before execution." };
+        if (!valid(input)) return invalid;
       }
 
       // Per-call sink so a batch-level pause is attributable to this exact call — see the
@@ -227,32 +267,49 @@ export async function runLoop(
       let callPending: PendingInteraction | undefined;
       const pendingSink: PendingInteractionSink = { push: (p) => { if (!callPending) callPending = p; } };
 
-      try {
-        const toolCtx = { ...ctx.toolContextBase, owner, turnId: turnBase, pending: pendingSink, images: imagesSink, knownUsers: knownUsersSink, reset: resetSink } as ToolContext & Required<ToolHosts>;
-        const result = await entry.execute(input, toolCtx);
-        if (callPending) {
-          paused.push({ call, pending: callPending });
-          return { call, value: "Awaiting a response before continuing." };
+      return tracer.startActiveSpan("execute_tool", {
+        attributes: { "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": entry.name },
+      }, async (span) => {
+        try {
+          const toolCtx = {
+            ...ctx.toolContextBase, owner, turnId: turnBase, abortSignal: ctx.abortSignal,
+            pending: pendingSink, images: imagesSink, knownUsers: knownUsersSink, reset: resetSink,
+          } as ToolContext & Required<ToolHosts>;
+          const result = await entry.execute(input, toolCtx);
+          if (callPending) {
+            paused.push({ call, pending: callPending });
+            return { call, value: "Awaiting a response before continuing." };
+          }
+          return { call, value: result.content };
+        } catch {
+          // Transport errors can contain credentials or user data. Neither the
+          // model transcript nor the trace should receive raw exceptions.
+          span.setStatus({ code: SpanStatusCode.ERROR });
+          return { call, value: "Tool execution failed. The outcome is unknown. Verify before retrying any action." };
+        } finally {
+          span.end();
         }
-        return { call, value: result.content };
-      } catch (err) {
-        return { call, value: `Tool error: ${err instanceof Error ? err.message : String(err)}` };
-      }
+      });
     };
 
     // timeout_member must land before delete_user_messages — otherwise the offending user can
     // keep posting new messages while deletion is still in flight. Ported from executor.ts.
     const timeoutCalls = toolCalls.filter((c) => c.toolName === "timeout_member");
     const otherCalls = toolCalls.filter((c) => c.toolName !== "timeout_member");
-    const timeoutResults = await Promise.all(timeoutCalls.map(runOne));
-    const otherResults = await Promise.all(otherCalls.map(runOne));
-    const resultByCallId = new Map([...timeoutResults, ...otherResults].map((r) => [r.call.toolCallId, r] as const));
+    const resultByCallId = new Map<string, string>();
+    for (const group of [timeoutCalls, otherCalls]) {
+      for (let i = 0; i < group.length; i += MAX_PARALLEL_TOOLS) {
+        const results = await Promise.all(group.slice(i, i + MAX_PARALLEL_TOOLS).map(runOne));
+        for (const { call, value } of results) resultByCallId.set(call.toolCallId, value);
+      }
+    }
 
+    const outputBudget = Math.max(512, Math.min(32000, Math.floor(budget / 3 / toolCalls.length)));
     const parts: { type: "tool-result"; toolCallId: string; toolName: string; output: { type: "text"; value: string } }[] = toolCalls.map((call) => ({
       type: "tool-result",
       toolCallId: call.toolCallId,
       toolName: call.toolName,
-      output: { type: "text", value: resultByCallId.get(call.toolCallId)!.value },
+      output: { type: "text", value: boundedToolOutput(resultByCallId.get(call.toolCallId)!, outputBudget) },
     }));
 
     // A pausing tool must be called alone — mirrors the old ask_question/automod-approval rule.
@@ -272,14 +329,9 @@ export async function runLoop(
     return { toolMessage: { role: "tool", content: parts } };
   };
 
-  while (iterations < maxIterations) {
-    if (ctx.isCancelled()) {
-      cancelled = true;
-      break;
-    }
-    iterations++;
-
-    for (const queued of ctx.dequeue()) {
+  const injectQueued = () => {
+    const batch = ctx.dequeue();
+    for (const queued of batch) {
       if (owner && (queued.author.userId !== owner.userId || queued.author.surface !== owner.surface)) {
         owner = null;
       }
@@ -287,7 +339,49 @@ export async function runLoop(
         ctx.knownUsers.set(queued.author.userId, queued.author);
       }
       messages.push({ role: "user", content: stampUserText(queued.text, queued.sentAt ?? new Date(), lastUserStamp(messages)) });
+      attachTriggerImages(queued.images);
     }
+
+    return batch.length > 0;
+  };
+
+  // The SDK owns transient retries. Stacking an outer network retry loop on top
+  // multiplies both request count and latency during an outage.
+  // Rebuild the prompt after dropping an image, including during forced wrap-up.
+  const generate = async (params: () => Parameters<typeof generateText>[0]) => {
+    while (!ctx.isCancelled()) {
+      try {
+        return await generateText({ ...params(), abortSignal: ctx.abortSignal, timeout: MODEL_TIMEOUT_MS, maxRetries: 1 });
+      } catch (err) {
+        if (ctx.isCancelled()) return null;
+        if (!(err instanceof Error)) throw err;
+        const failure = err as Error & { url?: string; statusCode?: number; responseBody?: string };
+        if (err.name === "AI_DownloadError") {
+          if (!failure.url || !removeImagePart(messages, failure.url)) throw err;
+          pushEphemeral({ role: "system", content: "An image download failed. Use the remaining evidence and disclose the limitation if relevant." });
+          continue;
+        }
+        // OpenRouter can wrap an upstream vision error in an otherwise generic 400.
+        // Never copy the provider body into the conversation or logs.
+        if (err.name !== "AI_APICallError" || ![400, 404, 422].includes(failure.statusCode ?? 0) ||
+            !/image|vision|multimodal/i.test(err.message + " " + (failure.responseBody ?? ""))) throw err;
+        const urls = messages.flatMap((m) => ephemeral.has(m) && m.role === "user" && Array.isArray(m.content)
+          ? m.content.flatMap((p) => p.type === "image" ? [String(p.image)] : []) : []);
+        if (!urls.length) throw err;
+        for (const url of urls) removeImagePart(messages, url);
+        visionRejected = true;
+        toolByName.delete("inspect_image");
+        if (aiTools) delete aiTools.inspect_image;
+        pushEphemeral({ role: "system", content: "The provider rejected image input. Do not request images again this turn. Explain the limitation and ask for the relevant text if needed." });
+      }
+    }
+    return null;
+  };
+
+  while (iterations < maxIterations) {
+    if (ctx.isCancelled()) return cancelledResult();
+    iterations++;
+    injectQueued();
 
     if (lastInputTokens > deps.model.contextLimit * contextRatio) {
       stopReason = "context";
@@ -299,18 +393,20 @@ export async function runLoop(
       pushEphemeral({ role: "system", content: buildBudgetWarning(stepsLeft) });
     }
 
-    const generateParams = (): Parameters<typeof generateText>[0] => ({
+    const generateParams = (answerOnly: boolean): Parameters<typeof generateText>[0] => ({
       model,
       messages: [
-        { role: "system", content: ctx.systemPrompt, providerOptions: { openrouter: { cacheControl: { type: "ephemeral" } } } },
-        ...(ctx.memoryBlock ? [{ role: "system" as const, content: ctx.memoryBlock }] : []),
-        ...messages,
+        ...promptMessages(),
+        ...(answerOnly ? [{
+          role: "system" as const,
+          content: "Your last response contained no visible answer. Give the user a concise plain-text reply now. Use only the available evidence and explain any limitations. Do not call tools.",
+        }] : []),
       ],
-      tools: aiTools,
-      maxOutputTokens: 4096,
+      tools: answerOnly ? undefined : aiTools,
+      maxOutputTokens: answerOnly ? 8192 : 4096,
       experimental_telemetry: {
         isEnabled: Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT),
-        functionId: "agent-loop",
+        functionId: answerOnly ? "agent-empty-recovery" : "agent-loop",
         // Do not export prompt/response content (user messages) to the OTel backend — IDs only.
         recordInputs: false,
         recordOutputs: false,
@@ -318,94 +414,44 @@ export async function runLoop(
       },
     });
 
-    // Network-retry / vision-fallback resilience, ported from src/agent/loop.ts. Mutates
-    // `messages` in place (image-part removal, vision fallback) so a retried generateParams()
-    // call picks up the fix.
-    let result = await (async () => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await generateText(generateParams());
-        } catch (err) {
-          // An injected image URL can expire between iterations; drop just the dead part.
-          if (err instanceof Error && err.name === "AI_DownloadError") {
-            const deadUrl = (err as Error & { url?: string }).url;
-            const removed = deadUrl ? removeImagePart(messages, deadUrl) : false;
-            if (!removed) throw err;
-            pushEphemeral({
-              role: "system",
-              content: "One of the attached images could not be loaded — its Discord CDN link expired. Re-fetch it with inspect_image using channel_id + message_id, or continue without it and say so to the moderator.",
-            });
-            continue;
-          }
-
-          const isSocketError = err instanceof Error && err.name === "AI_APICallError" && err.message.includes("socket connection was closed");
-          if (!isSocketError) throw err;
-
-          // Pure-image user message in context indicates vision is unsupported. Scan backward
-          // rather than checking the tail — steering notes are appended after image injection.
-          let imageIdx = -1;
-          for (let i = messages.length - 1; i >= 0 && imageIdx === -1; i--) {
-            const m = messages[i];
-            if (m.role === "user" && Array.isArray(m.content) && m.content.length > 0 && m.content.every((c: { type: string }) => c.type === "image")) {
-              imageIdx = i;
-            }
-          }
-
-          if (imageIdx !== -1) {
-            messages.splice(imageIdx, 1);
-            messages.push({
-              role: "system",
-              content: "The image(s) attached to this message could not be processed — this model does not support vision. Proceed without the image content and note this limitation to the moderator.",
-            });
-            return await generateText(generateParams());
-          }
-
-          if (attempt < MAX_NETWORK_RETRIES) {
-            if (ctx.isCancelled()) throw err;
-            await new Promise<void>((r) => setTimeout(r, 1000 * 2 ** attempt));
-            if (ctx.isCancelled()) throw err;
-            continue;
-          }
-          throw err;
-        }
-      }
-    })();
-
-    let zeroContent = isZeroContentResult(result);
-    for (let attempt = 0; attempt < MAX_ZERO_RETRIES && zeroContent; attempt++) {
-      // Accumulate tokens from the discarded retry attempt before overwriting result.
-      accumulateUsage(result.usage);
-      if (ctx.isCancelled()) {
-        cancelled = true;
-        break;
-      }
-      await new Promise<void>((r) => setTimeout(r, 500 * 2 ** attempt));
-      if (ctx.isCancelled()) {
-        cancelled = true;
-        break;
-      }
-      result = await generateText(generateParams());
-      zeroContent = isZeroContentResult(result);
-    }
-    if (cancelled) break;
+    const generateStep = (answerOnly = false) => generate(() => generateParams(answerOnly));
+    const result = await generateStep();
+    if (!result) return cancelledResult();
     accumulateUsage(result.usage);
+    if (ctx.isCancelled()) return cancelledResult();
 
-    if (ctx.isCancelled()) {
-      cancelled = true;
-      break;
-    }
-
-    const { text, toolCalls, finishReason } = result;
+    const { text, toolCalls } = result;
 
     if (!toolCalls?.length) {
-      if (zeroContent) {
-        messages.push({ role: "assistant", content: "(empty response — provider error)" });
+      // A message can arrive while the final answer is being generated. The
+      // draft was never delivered, so discard it and answer the updated turn.
+      if (injectQueued()) continue;
+      let final = result;
+      // Reasoning tokens count as output, even if there is no visible text.
+      // Allow one prose-only retry without risking another action.
+      if (!usableText(text) && result.finishReason !== "content-filter") {
+        const retry = await generateStep(true);
+        if (!retry) return cancelledResult();
+        accumulateUsage(retry.usage);
+        if (ctx.isCancelled()) return cancelledResult();
+        if (injectQueued()) continue;
+        final = retry;
+      }
+      const truncated = final.finishReason === "length";
+      const answer = usableText(final.text);
+      const displayText = truncated
+        ? [answer, OUTPUT_LIMIT_NOTE].filter(Boolean).join("\n\n")
+        : answer || EMPTY_ANSWER_NOTICE;
+      if (truncated || !answer || final !== result) {
+        messages.push({ role: "assistant", content: displayText });
       } else {
         pushAssistantTurn(messages, result);
       }
-      const displayText = text || (zeroContent ? "The AI provider returned an empty response. Please try again in a moment." : "(no response)");
       return {
-        reply: { segments: toReplySegments(displayText), usage: usage(), toolTrace: usedTools, cancelled: false },
+        reply: {
+          segments: toReplySegments(displayText), usage: usage(), toolTrace: usedTools, cancelled: false,
+          ...(truncated ? { stoppedEarly: "length" as const } : {}),
+        },
         messages: historyOut(),
         owner,
         cancelled: false,
@@ -413,6 +459,11 @@ export async function runLoop(
       };
     }
 
+    if (new Set(toolCalls.map((tc) => tc.toolCallId)).size !== toolCalls.length) {
+      // No unambiguous result pairing is possible. Never replay a side effect.
+      pushEphemeral({ role: "system", content: "Duplicate tool call IDs. No tools ran. Retry with unique IDs." });
+      continue;
+    }
     for (const tc of toolCalls) {
       if (typeof tc.input === "string") {
         try {
@@ -422,23 +473,29 @@ export async function runLoop(
         }
       }
     }
-    const dispatched = toolCalls.map((tc) => ({ name: tc.toolName, input: tc.input as Record<string, unknown> }));
+    const dispatched = toolCalls.map((tc) => ({
+      name: tc.toolName,
+      input: tc.input && typeof tc.input === "object" && !Array.isArray(tc.input) ? tc.input as Record<string, unknown> : {},
+    }));
     usedTools.push(...dispatched);
     ctx.onToolsDispatched?.(dispatched);
 
-    if (text && !text.startsWith("[Internal:") && ctx.onInterim) {
+    if (usableText(text) && ctx.onInterim) {
       await ctx.onInterim({ segments: toReplySegments(text), usage: usage(), toolTrace: dispatched, cancelled: false });
     }
 
-    messages.push(...result.response.messages);
-
-    const { toolMessage, pending } = await dispatchTools(
-      toolCalls as { toolCallId: string; toolName: string; input: Record<string, unknown> }[],
-    );
+    if (ctx.isCancelled()) return cancelledResult();
+    // The SDK synthesizes tool-error messages for malformed calls. We handle
+    // those locally, so retain only the assistant half to avoid double results.
+    messages.push(...result.response.messages.filter((m) => m.role === "assistant"));
+    const { toolMessage, pending } = await dispatchTools(toolCalls);
     messages.push(toolMessage);
+    ctx.checkpoint?.(historyOut(), resetRequested);
+    if (ctx.isCancelled()) return cancelledResult();
 
     if (pending) {
       return {
+        resetRequested,
         reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: false },
         messages: historyOut(),
         owner,
@@ -456,31 +513,18 @@ export async function runLoop(
     if (novelUsers.length > 0) {
       messages.push({ role: "system", content: buildUserNote(novelUsers.splice(0)) });
     }
-
-    void finishReason;
   }
 
-  if (cancelled) {
-    return {
-      reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: true },
-      messages: historyOut(),
-      owner,
-      cancelled: true,
-    };
-  }
-
-  // Out of budget — funnel into a forced single tool call, same salvage tiers as the old loop.
+  if (ctx.isCancelled()) return cancelledResult();
+  injectQueued();
+  ctx.onWrapUp?.();
+  // Out of budget. Ask for a final answer without authorizing further actions.
   let finalText = "";
-  let lastReasoningText = "";
   for (let attempt = 0; attempt < 2 && !finalText; attempt++) {
     pushEphemeral({ role: "system", content: attempt === 0 ? WRAP_UP_PROMPT : WRAP_UP_RETRY_PROMPT });
-    const finalResult = await generateText({
+    const finalResult = await generate(() => ({
       model,
-      messages: [
-        { role: "system", content: ctx.systemPrompt },
-        ...(ctx.memoryBlock ? [{ role: "system" as const, content: ctx.memoryBlock }] : []),
-        ...messages,
-      ],
+      messages: promptMessages(),
       tools: {
         [SUBMIT_FINAL_ANSWER_TOOL_NAME]: {
           description: "Deliver your final written answer. This is the only way to respond — call it exactly once with your complete write-up.",
@@ -500,22 +544,22 @@ export async function runLoop(
         recordOutputs: false,
         metadata: { conversationKey: conversationKey(ctx.conversation), surface: ctx.conversation.surface },
       },
-    });
+    }));
+    if (!finalResult) return cancelledResult();
     accumulateUsage(finalResult.usage);
-    lastReasoningText = finalResult.reasoningText ?? "";
-    finalText = usableText(finalResult.text) || extractSubmittedAnswer(finalResult.toolCalls);
+    if (ctx.isCancelled()) return cancelledResult();
+    finalText = usableText(extractSubmittedAnswer(finalResult.toolCalls)) || usableText(finalResult.text);
     if (finalText) {
-      pushAssistantTurn(messages, { text: finalText, toolCalls: finalResult.toolCalls, response: finalResult.response });
+      if (finalResult.finishReason === "length") finalText += `\n\n${OUTPUT_LIMIT_NOTE}`;
+      messages.push({ role: "assistant", content: finalText });
     } else {
       pushEphemeral({ role: "assistant", content: WRAP_UP_EMPTY_HISTORY });
     }
   }
-  if (!finalText && lastReasoningText) {
-    finalText = buildReasoningSalvage(lastReasoningText);
-    if (finalText) messages.push({ role: "assistant", content: finalText });
-  }
+  // Private reasoning can contain unverified accusations or sensitive data.
+  // Only a submitted answer, ordinary prose or the deterministic summary is safe.
   if (!finalText) {
-    finalText = buildToolSummaryFallback(usedTools, stopReason);
+    finalText = buildToolSummaryFallback(usedTools.filter((tool) => toolByName.has(tool.name)), stopReason);
     messages.push({ role: "assistant", content: finalText });
   }
 
@@ -525,5 +569,6 @@ export async function runLoop(
     messages: historyOut(),
     owner,
     cancelled: false,
+    resetRequested,
   };
 }

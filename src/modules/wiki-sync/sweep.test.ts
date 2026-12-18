@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,25 +8,10 @@ import type { Client } from "discord.js";
 import type { WikiSyncContext } from "./context.ts";
 import type { WikiSource } from "./sources.ts";
 
-// Stub the two heavy, side-effecting deps so a sweep can run without a real git remote or Pi model.
-// The real exports are spread back in so other modules/tests importing these keep working (the mock
-// registry is process-wide): only `openWikiRepo`/`runWikiSyncSession` are overridden.
 import * as realGit from "./git.ts";
 import * as realPiSession from "./piSession.ts";
 
-mock.module("./git.ts", () => ({
-  ...realGit,
-  openWikiRepo: async () => ({ dir: "/tmp/wiki-sync-test-repo", git: {} }),
-}));
 let failSession = false;
-mock.module("./piSession.ts", () => ({
-  ...realPiSession,
-  runWikiSyncSession: async () => {
-    if (failSession) throw new Error("session failed");
-    return { finalText: "", commitSha: null };
-  },
-}));
-
 const { getDb, initDb, closeDb } = await import("../../db/index.ts");
 const { getWikiSyncWatermark } = await import("../../db/wikiSync.ts");
 const { runWikiSyncSweep } = await import("./sweep.ts");
@@ -42,7 +27,16 @@ const saved = {
 
 let tmp: string;
 
+// Restore both spies after this suite so SDK integration tests use the actual harness.
+const openRepo = spyOn(realGit, "openWikiRepo");
+const runSession = spyOn(realPiSession, "runWikiSyncSession");
+
 beforeAll(async () => {
+  openRepo.mockImplementation(async () => ({ dir: "/tmp/wiki-sync-test-repo", git: {} as realGit.WikiRepo["git"] }));
+  runSession.mockImplementation(async () => {
+    if (failSession) throw new Error("session failed");
+    return { finalText: "", commitSha: null };
+  });
   tmp = await mkdtemp(join(tmpdir(), "wiki-sync-sweep-test-"));
   config.databasePath = join(tmp, "test.db");
   config.wikiSync.inboxDir = join(tmp, "inbox");
@@ -50,6 +44,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  openRepo.mockRestore();
+  runSession.mockRestore();
   closeDb();
   config.guildConfig = saved.guildConfig;
   config.teams = saved.teams;

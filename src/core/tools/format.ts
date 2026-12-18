@@ -42,7 +42,7 @@ export interface ModCaseLike {
 }
 
 export function formatModCaseLine(c: ModCaseLike): string {
-  const parts = [`case:${c.caseId} [${c.action}] subject: u:${c.userId} (${c.userTag}) t:${c.actionTime}`];
+  const parts = [`case:${c.caseId} [${c.action}] subject: u:${c.userId} (${c.userTag}) t:${Math.floor(c.actionTime / 1000)}`];
   if (c.executorId) parts.push(`  executor: u:${c.executorId}`);
   if (c.reason) parts.push(`  reason: ${c.reason}`);
   return parts.join("\n");

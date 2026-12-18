@@ -80,7 +80,7 @@ export class DiscordMessageCacheHost {
     query?: string; userIds?: string[]; channelId?: string; since?: number; until?: number;
     limit?: number; isAutomod?: boolean; includeBots?: boolean;
   }): DiscordMessageResult[] | { error: string } {
-    const limit = Math.min(args.limit ?? 20, 100);
+    const limit = Math.max(1, Math.min(Math.trunc(args.limit ?? 20), 100));
 
     if (args.query) {
       let sql = `
@@ -137,13 +137,13 @@ export class DiscordMessageCacheHost {
   }
 
   getConversationContext(args: { messageId: string; window?: number }): DiscordMessageResult[] | { error: string } {
-    const window = args.window ?? 10;
+    const window = Math.min(50, Math.max(0, Math.trunc(args.window ?? 10)));
 
     const anchor = this.db
-      .query<{ id: number; channel_id: string; created_at: number }, [string]>(
-        "SELECT id, channel_id, created_at FROM messages WHERE discord_id = ?",
+      .query<{ id: number; channel_id: string; created_at: number }, [string, string]>(
+        "SELECT id, channel_id, created_at FROM messages WHERE discord_id = ? AND guild_id = ?",
       )
-      .get(args.messageId);
+      .get(args.messageId, this.guildId);
 
     if (!anchor) {
       return {
@@ -245,7 +245,7 @@ export class DiscordMessageCacheHost {
 
   getRecentActivity(args: { userId: string; days?: number; limit?: number }): DiscordMessageResult[] {
     const days = args.days ?? 7;
-    const limit = Math.min(args.limit ?? 15, 200);
+    const limit = Math.max(1, Math.min(Math.trunc(args.limit ?? 15), 200));
     const since = Date.now() - days * 24 * 60 * 60 * 1000;
 
     const rows = this.db

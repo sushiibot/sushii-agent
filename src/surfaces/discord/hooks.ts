@@ -30,12 +30,12 @@ export interface RegisterDiscordHooksDeps {
   generateTitle?(history: ModelMessage[]): Promise<string | null>;
 }
 
-const typingIntervals = new Map<string, ReturnType<typeof setInterval>>();
+const typingIntervals = new Map<string, { timer?: ReturnType<typeof setInterval> }>();
 
 function stopTyping(key: string): void {
   const interval = typingIntervals.get(key);
   if (interval) {
-    clearInterval(interval);
+    if (interval.timer) clearInterval(interval.timer);
     typingIntervals.delete(key);
   }
 }
@@ -65,14 +65,16 @@ async function defaultGenerateTitle(history: ModelMessage[]): Promise<string | n
     .slice(-6);
 
   const result = await generateText({
-    model: openaiProvider(config.openaiModel),
+    model: openaiProvider(config.compactionModel || config.openaiModel),
+    maxRetries: 0,
+    timeout: 10_000,
     messages: [
       ...textHistory,
       { role: "user", content: "Write a thread title of 5 words or fewer summarizing this conversation topic. Do not include any person's name or username. Return only the title, no quotes or punctuation." },
     ],
-    maxOutputTokens: 60,
+    maxOutputTokens: 256,
   });
-  return result.text.trim() || null;
+  return result.finishReason === "stop" ? result.text.trim() || null : null;
 }
 
 /** Wires the observational (Tier 3) hooks (contracts.ts §6) for the Discord surface: ⏳/✅
@@ -91,18 +93,28 @@ export function registerDiscordHooks(bus: HookBus, deps: RegisterDiscordHooksDep
     msg.react("✅").catch(() => {});
   });
 
+  bus.on("onUndelivered", ({ inbound }) => {
+    const msg = inboundMessages.get(inbound);
+    if (!msg) return;
+    msg.reactions.cache.get("⏳")?.users.remove(msg.client.user.id).catch(() => {});
+    msg.reply({ content: "The previous turn ended before I could read this message. Please send it again.", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+  });
+
   bus.on("onTurnStart", ({ conversation }) => {
     const key = conversationKey(conversation);
+    stopTyping(key);
+    const state: { timer?: ReturnType<typeof setInterval> } = {};
+    typingIntervals.set(key, state);
     void deps.resolveThread(conversation).then((thread) => {
-      if (!thread) return;
+      if (!thread || typingIntervals.get(key) !== state) return;
       thread.sendTyping().catch(() => {});
-      stopTyping(key);
-      typingIntervals.set(key, setInterval(() => { thread.sendTyping().catch(() => {}); }, TYPING_INTERVAL_MS));
-    });
+      state.timer = setInterval(() => { thread.sendTyping().catch(() => {}); }, TYPING_INTERVAL_MS);
+    }).catch(() => {});
   });
 
   const stopTypingFor = (conversation: ConversationRef) => stopTyping(conversationKey(conversation));
   bus.on("onTurnEnd", (ctx) => stopTypingFor(ctx.conversation));
+  bus.on("onTurnError", ({ conversation }) => stopTypingFor(conversation));
   bus.on("onCancelled", ({ conversation }) => stopTypingFor(conversation));
   bus.on("onPaused", ({ conversation }) => stopTypingFor(conversation));
 
@@ -127,6 +139,6 @@ export function registerDiscordHooks(bus: HookBus, deps: RegisterDiscordHooksDep
       } catch (err) {
         logger.error({ err }, "failed to rename thread");
       }
-    });
+    }).catch(() => {});
   });
 }

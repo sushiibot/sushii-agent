@@ -5,6 +5,8 @@ import type { ToolEntry } from "../../contracts.ts";
 import "../hosts.ts";
 import "../pendingSink.ts";
 import { formatMessageRows, collectKnownUsersFromRows } from "../format.ts";
+import { parseSeverity } from "../../../modules/moderation/enforcementGuard.ts";
+import { SEVERITY_PARAMETER } from "./enforcement.ts";
 
 export const fetchChannelMessagesEntry: ToolEntry<"discord"> = {
   name: "fetch_channel_messages",
@@ -382,15 +384,21 @@ export const timeoutMemberEntry: ToolEntry<"discord"> = {
       properties: {
         user_id: { type: "string", description: "Discord user ID of the member to timeout." },
         duration_ms: { type: "number", description: "Timeout duration in milliseconds (default: 3600000, max: 2419200000)." },
+        severity: SEVERITY_PARAMETER,
         reason: { type: "string", description: "Category label shown to the user, 1-2 words (e.g. \"Harassment\", \"Spam\"). Never include evidence or reasoning." },
       },
-      required: ["user_id", "duration_ms"],
+      required: ["user_id", "duration_ms", "severity"],
     },
   },
   requiresHosts: ["discord"],
   async execute(input, ctx) {
     const gc = ctx.discord.getModerationConfig();
     if (!gc) return { content: "Guild not configured" };
+    const refusal = await ctx.discord.checkEnforcement({
+      userId: input.user_id as string,
+      severity: parseSeverity(input.severity),
+    });
+    if (refusal) return { content: refusal };
     const raw = await ctx.discord.timeoutMember({
       userId: input.user_id as string,
       durationMs: input.duration_ms as number,

@@ -95,6 +95,10 @@ export interface AutoModTrigger {
 }
 
 export interface InboundMessage {
+  /** Author-only text for memory, excluding quoted context. Empty suppresses extraction. */
+  authoredText?: string;
+  /** Internal first-run scan, never a user request. */
+  serverScan?: boolean;
   conversation: ConversationRef;
   author: AuthorRef;
   /** Normalized text, bot-mention already stripped by the surface. */
@@ -129,7 +133,7 @@ export type ReplySegment =
   | { kind: "text"; text: string } // still carries u:/c:/t:/e:/msg: tokens; surface expands
   | { kind: "separator" }; // was `\n---\n`
 
-export type StopReason = "iterations" | "context";
+export type StopReason = "iterations" | "context" | "length";
 
 export interface TurnUsage {
   model: string;
@@ -148,6 +152,7 @@ export interface ToolActivity {
 }
 
 export interface AgentReply {
+  interim?: boolean;
   segments: ReplySegment[];
   usage: TurnUsage;
   toolTrace: ToolActivity[];
@@ -300,6 +305,7 @@ export interface Interceptors {
  * and thread-title generation (an onTurnEnd hook) all live here.
  */
 export interface TurnEndContext {
+  authoredText?: string;
   conversation: ConversationRef;
   reply: AgentReply;
   toolUseCount: number;
@@ -322,9 +328,11 @@ export interface HookEvents {
   onToolsDispatched(ctx: { conversation: ConversationRef; tools: ToolActivity[] }): void;
   onInterim(ctx: { conversation: ConversationRef; reply: AgentReply }): void;
   onQueued(ctx: { conversation: ConversationRef; inbound: InboundMessage }): void;
+  onUndelivered(ctx: { conversation: ConversationRef; inbound: InboundMessage }): void;
   onConsumed(ctx: { conversation: ConversationRef; inbound: InboundMessage }): void;
   onPaused(ctx: { conversation: ConversationRef; pending: PendingInteraction }): void;
   onTurnEnd(ctx: TurnEndContext): void;
+  onTurnError(ctx: { conversation: ConversationRef }): void;
   onCancelled(ctx: { conversation: ConversationRef }): void;
 }
 
@@ -355,7 +363,10 @@ export interface ResetSink {
 }
 
 export interface ToolContext {
+  abortSignal?: AbortSignal;
   space: { surface: SurfaceId; spaceId: string };
+  /** The conversation this turn runs in — lets a tool route a later, out-of-turn reply back to it. */
+  conversation?: ConversationRef;
   /** Whether this turn runs in a private/DM context — threaded into execution authz's
    *  personal-space check (a Slack DM's spaceId is the teamId, not "dm", so a space-string test
    *  can't infer it). */

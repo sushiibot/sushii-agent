@@ -1,0 +1,13 @@
+[Unit]
+Description=sushii-agent local dispatch (starts T3 Code threads for dispatched tasks)
+After=network-online.target t3code.service
+
+[Service]
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.bun/bin/bun %h/sushii/sushii-agent/local-dispatch/daemon.ts %h/.config/sushii-local-dispatch/config.json
+WorkingDirectory=%h/sushii/sushii-agent
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

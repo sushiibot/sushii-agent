@@ -2,54 +2,50 @@ import type { ModelMessage } from "ai";
 import type { Compactor, CompactionOutcome } from "../contracts.ts";
 
 export interface SummarizeFoldOptions {
-  /** Folds a run of older turns into one summary string. Injected so tests need no real LLM. */
-  summarize: (messages: ModelMessage[]) => Promise<string>;
-  /** Turns kept verbatim at the tail. A turn = a `user` message plus the assistant/tool messages up
-   *  to the next `user`. */
+  /** Return null on failure so the original transcript stays available for a later retry. */
+  summarize: (messages: ModelMessage[]) => Promise<string | null>;
+  /** Maximum turns kept verbatim. Large turns may leave room for fewer. */
   tailTurns?: number;
   /** Fold when estimated tokens reach `contextLimit * ratio`. Default sits below the 0.85 force-wrap. */
   ratio?: number;
 }
 
-/** Approximate: JSON length / 4 chars-per-token. Good enough to trigger a fold well before the wall. */
-function estimateTokens(messages: ModelMessage[]): number {
-  return Math.ceil(JSON.stringify(messages).length / 4);
-}
-
-/** Default summarize-fold compactor. Folds only on `user`-turn boundaries, which keeps every
- *  assistant tool-call together with its `tool` result(s) — a tail that begins at a `user` message
- *  can never orphan a `tool_call_id`. */
+/** Fold only whole turns to keep assistant tool calls paired with their results. Always keep the
+ *  latest turn, even when that turn alone exceeds the budget. */
 export function createSummarizeFoldCompactor(opts: SummarizeFoldOptions): Compactor {
-  const tailTurns = opts.tailTurns ?? 10;
+  const tailTurns = Math.max(1, Math.floor(opts.tailTurns ?? 10));
   const ratio = opts.ratio ?? 0.6;
 
   return {
     async maybeCompact({ messages, contextLimit }): Promise<CompactionOutcome> {
-      if (estimateTokens(messages) < contextLimit * ratio) {
-        return { messages, compacted: false, factCandidates: [] };
-      }
-
-      const userTurnStarts: number[] = [];
+      const unchanged = { messages, compacted: false, factCandidates: [] };
+      // Estimate four chars/token. Measure each message once, including its array separator.
+      const threshold = contextLimit * ratio * 4;
+      const starts: { index: number; offset: number }[] = [];
+      let chars = 1;
       for (let i = 0; i < messages.length; i++) {
-        if (messages[i].role === "user") userTurnStarts.push(i);
+        const message = messages[i];
+        if (message.role === "user") starts.push({ index: i, offset: chars });
+        chars += JSON.stringify(message).length + 1;
+      }
+      // A leading system summary alone is never a reason to summarize again.
+      if (chars < threshold || starts.length < 2) return unchanged;
+
+      // Leave headroom for the summary and new turns to avoid folding again immediately.
+      let firstKept = starts.length - 1;
+      while (firstKept > Math.max(1, starts.length - tailTurns)) {
+        if (chars - starts[firstKept - 1].offset > threshold * 0.75) break;
+        firstKept--;
       }
 
-      const foldBoundary =
-        userTurnStarts.length > tailTurns
-          ? userTurnStarts[userTurnStarts.length - tailTurns]
-          : (userTurnStarts[0] ?? 0);
-
-      // Nothing older than the kept tail (single/oversized turn, or no user boundary at all).
-      if (foldBoundary <= 0) {
-        return { messages, compacted: false, factCandidates: [] };
-      }
-
-      const older = messages.slice(0, foldBoundary);
-      const tail = messages.slice(foldBoundary);
-      const summary = await opts.summarize(older);
-
+      const { index, offset } = starts[firstKept];
+      const summary = (await opts.summarize(messages.slice(0, index)))?.trim();
+      if (!summary) return unchanged;
+      const note: ModelMessage = { role: "system", content: summary };
+      // Never spend more context or discard detail for a fold that didn't save space.
+      if (JSON.stringify(note).length + 1 >= offset - 1) return unchanged;
       return {
-        messages: [{ role: "system", content: summary }, ...tail],
+        messages: [note, ...messages.slice(index)],
         compacted: true,
         factCandidates: [],
       };

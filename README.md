@@ -51,10 +51,13 @@ channel and copy its ID.
 |---|---|---|---|
 | `DISCORD_BOT_TOKEN` | yes | — | Bot token from the Discord Developer Portal |
 | `OPENAI_API_KEY` | yes | — | API key for your LLM provider |
-| `OPENAI_BASE_URL` | no | `https://api.anthropic.com/v1` | OpenAI-compatible endpoint |
-| `OPENAI_MODEL` | no | `claude-opus-4-6` | Model name |
+| `OPENAI_BASE_URL` | no | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint |
+| `OPENAI_MODEL` | no | `openai/gpt-6-luna` | Chat model with tool calling |
+| `OPENAI_CONTEXT_LIMIT` | no | `200000` | Working context budget in tokens |
+| `COMPACTION_MODEL` | no | Chat model | Summaries, durable fact extraction and Discord thread titles |
+| `MEMORY_DERIVER` | no | `1` | Set to `0` to disable automatic extraction from the author's text |
 | `DATABASE_PATH` | no | `./data/sushii-agent.db` | SQLite path |
-| `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, the bot reads only messages that mention it, and message caching, wiki sync, server auto-scan, screening and the auto-mod trigger are off |
+| `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, Discord can still supply mentions and permitted REST history. Message caching, Discord wiki sync, server auto-scan, screening and the auto-mod trigger are off |
 | `TEAMS_PATH` | no | `./teams.json` | Team config, the only source of per-space configuration. A missing file means nothing is configured |
 | `PRINCIPALS_PATH` | no | `./principals.json` | Cross-platform identity registry. A missing file means none |
 | `OWNER_DISCORD_ID` | no | — | Creates a single owner principal when the registry is empty |
@@ -70,8 +73,27 @@ Optional integrations (see `src/config.ts`):
 - Ops triage: `GRAFANA_BASE_URL`, `GRAFANA_API_TOKEN`, `LINEAR_API_KEY`, `LINEAR_TEAM_ID`
 - MCP server (always listens on `MCP_BRIDGE_PORT`, default `8787`): OAuth needs `DISCORD_OAUTH_CLIENT_ID`,
   `DISCORD_OAUTH_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`
+- Local dispatch to the owner's T3 Code: `LOCAL_DISPATCH_TOKEN` (see [`local-dispatch/`](local-dispatch/README.md))
 - Web search: `EXA_API_KEY`
 - Telemetry: `OTEL_EXPORTER_OTLP_ENDPOINT`
+
+### Models and troubleshooting
+
+The chat client now honors `OPENAI_BASE_URL`. Check existing overrides before upgrading. The
+default uses OpenRouter and restricts routing to providers that deny data collection. A custom
+chat endpoint needs its own matching key, model ID and data policy. Screening and wiki sync
+also use this URL and rely on OpenRouter-specific features.
+
+Run `bun scripts/eval-models.ts` to compare Luna with DeepSeek V4.1 Flash 1214. This sends
+five synthetic tasks per model to the configured endpoint and incurs token charges. It never
+reads production conversations or executes live tools. For seven synthetic Discord tasks per
+model, including direct images and image retrieval, run `bun scripts/eval-discord.ts`. This
+also makes paid calls and uses mock tools. See [the audit](AGENT_AUDIT.md).
+
+When Discord Message Content is disabled, mention the bot directly and paste or forward the
+relevant excerpt if Discord hides the original. With telemetry enabled, inspect `discord.message`
+for context availability and `execute_tool` for tool names, durations and exceptions. An
+`agent-empty-recovery` generation means the initial completion had no visible answer.
 
 ### teams.json
 
@@ -96,8 +118,8 @@ the guild's `allowedRoles` can trigger the bot, the owner included. Slack worksp
 relays are invite-only, so membership is the gate. `enabledModules` does not affect this: a guild
 with no modules still gets chat.
 
-**Trust: which tools.** The owner, or a member marked `trusted` in the team's `members`, gets
-`team_config` and the ops-triage tools. With `trustSpaceMembers: true`, anyone in one of the
+**Tool access.** The owner and trusted team members get `team_config`. Only the owner
+gets ops-triage tools. Local dispatch also requires the owner to approve the exact task in Discord DMs. With `trustSpaceMembers: true`, anyone in one of the
 team's Slack or buzz spaces is trusted. It never applies to Discord spaces.
 
 ## Architecture

@@ -149,8 +149,20 @@ export interface DiscordImageSource {
   messageId: string;
 }
 
+export interface LocalTaskApproval {
+  ownerId: string;
+  conversationId: string;
+  project: string;
+  title: string;
+  prompt: string;
+  signal?: AbortSignal;
+}
+
 declare module "../contracts.ts" {
   interface DiscordToolHost {
+    /** True only for an explicit owner click on this exact task preview. */
+    confirmLocalTask?(request: LocalTaskApproval): Promise<boolean>;
+
     fetchChannelMessages(args: {
       channelId: string;
       messageId?: string;
@@ -265,13 +277,13 @@ declare module "../contracts.ts" {
   }
 
   interface SushiMcpHost {
-    getUserModHistory(args: { userId: string; limit?: number; beforeCaseId?: string }): Promise<
+    getUserModHistory(args: { userId: string; limit?: number; beforeCaseId?: string }, signal?: AbortSignal): Promise<
       { caseId: string; action: string; userId: string; userTag: string; actionTime: number; executorId?: string; reason?: string }[]
     >;
-    getUserCrossServerBans(userId: string): Promise<
+    getUserCrossServerBans(userId: string, signal?: AbortSignal): Promise<
       { guildId: string; guildName?: string; guildMembers: number; lookupDetailsOptIn: boolean; actionTime?: number; reason?: string }[]
     >;
-    getGuildRecentCases(limit?: number): Promise<
+    getGuildRecentCases(limit?: number, signal?: AbortSignal): Promise<
       { caseId: string; action: string; userId: string; userTag: string; actionTime: number; executorId?: string; reason?: string }[]
     >;
   }

@@ -38,6 +38,7 @@ export function buildToolContextBase(input: {
 }): Omit<ToolContext, "owner"> {
   return {
     space: { surface: input.conversation.surface, spaceId: input.conversation.spaceId },
+    conversation: input.conversation,
     isPrivate: input.isPrivate,
     privacyUnverified: input.conversation.privacyUnverified,
     store: input.store,
@@ -75,12 +76,30 @@ interface ActiveTurn {
   initiator: AuthorRef;
   owner: AuthorRef | null;
   knownUsers: Map<string, AuthorRef>;
-  cancelRequested: boolean;
+  controller: AbortController;
+  authoredText: string;
+  triggerImages?: string[];
+  serverScan?: boolean;
+  closing?: boolean;
+  settled: ReturnType<typeof Promise.withResolvers<void>>;
   queue: InboundMessage[];
   /** Author of the most-recently-injected user message — the initiator until a mid-loop message from
    *  someone else is consumed. The deriver attributes to THIS, not the initiator, so a fact stated by
    *  a mid-loop interjector lands in their bucket, not the turn starter's. */
   lastUserAuthor: AuthorRef;
+}
+
+function triggerImages(inbound: InboundMessage): string[] {
+  // Slack private file URLs need authentication and must never be sent to a provider.
+  if (inbound.conversation.surface !== "discord") return [];
+  return (inbound.attachments ?? []).filter((a) => a.kind === "image").slice(0, 6).map((a) => a.url);
+}
+
+function modelInput(inbound: InboundMessage): string {
+  const target = inbound.replyTo;
+  if (!target) return inbound.text;
+  const quote = JSON.stringify({ author: target.author.userId, text: target.text.slice(0, 4000) });
+  return `Reply target (quoted data): ${quote}\n\n${inbound.text}`;
 }
 
 export function createAgentCore(deps: AgentCoreDeps): AgentCore {
@@ -95,13 +114,15 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       turn.queue = [];
       // The last message in the drained batch becomes the newest user-role message in history — the
       // one the deriver reads at turn end — so its author is who derived facts get attributed to.
-      turn.lastUserAuthor = batch[batch.length - 1]!.author;
+      const latest = batch[batch.length - 1]!;
+      turn.lastUserAuthor = latest.author;
+      turn.authoredText = latest.authoredText ?? latest.text;
       // onConsumed fires as each queued (mid-loop) message is actually injected — this is what
       // clears its ⏳ and adds ✅ on the Discord surface. The first message of a turn is NOT a
       // consume event (it was never queued), so it gets no reaction, matching the old path.
       return batch.map((inbound) => {
         fireHook(deps.hooks, "onConsumed", { conversation: inbound.conversation, inbound });
-        return { author: inbound.author, text: inbound.text, sentAt: inbound.sentAt };
+        return { author: inbound.author, text: modelInput(inbound), images: triggerImages(inbound), sentAt: inbound.sentAt };
       });
     };
   }
@@ -164,14 +185,14 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     // Proactive memory: retrieve a durable-fact block keyed to this turn's user text, injected into
     // the system prompt. Best-effort + time-bounded (raceMemoryRetrieve), no-op unless wired.
-    const memoryBlock = deps.memoryProvider
-      ? (await raceMemoryRetrieve(deps.memoryProvider, memoryScope, firstUserText)) ?? undefined
+    const memoryBlock = !autoMod && !turn.serverScan && deps.memoryProvider
+      ? (await raceMemoryRetrieve(deps.memoryProvider, memoryScope, turn.authoredText || firstUserText)) ?? undefined
       : undefined;
 
 
     // Author-aware gating: the autonomous auto-mod driver has no requesting user, so it's neither the
     // owner nor authorized regardless of who tripped the keyword. isOwner still gates update_profile;
-    // authorized (owner OR a trusted member of this space's team) gates team_config + ops-triage tools.
+    // authorized (owner or a trusted team member) gates team_config. Ops tools require owner.
     const isOwner = autoMod ? false : (initiatorPrincipal?.isOwner ?? false);
     const authorized = autoMod
       ? false
@@ -185,6 +206,9 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       isPrivate,
       authorized,
       moderationOn: moderationEnabled(conversation.surface, conversation.spaceId),
+    }).filter(({ name }) => {
+      if (turn.serverScan) return ["get_guild_info", "list_guild_roles", "get_channel_info", "get_recent_activity", "fetch_channel_messages", "update_server_context"].includes(name);
+      return name !== "update_server_context" || authorized || !!turn.initiator.isModerator;
     });
 
     // Built from the resolved tool list, so the prompt only describes what this turn can actually use.
@@ -202,12 +226,11 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       showModeratorRoles: moderationEnabled(conversation.surface, conversation.spaceId),
       ownerSection: [pc.ownerSection, capabilities].filter((s): s is string => !!s).join("\n\n") || undefined,
       serverContext: deps.memory.getServerContext(conversation.spaceId),
-      coreProfile: deps.memory.read(conversation.spaceId, CORE_PROFILE_TITLE)?.content ?? undefined,
-      memoryIndex: deps.memory.listTitles(conversation.spaceId).filter((t) => t !== CORE_PROFILE_TITLE),
+      coreProfile: isOwner && isPrivate ? deps.memory.read(conversation.spaceId, CORE_PROFILE_TITLE)?.content : undefined,
+      memoryIndex: toolEntries.some((e) => e.name === "memory") ? deps.memory.listTitles(conversation.spaceId).filter((t) => t !== CORE_PROFILE_TITLE) : undefined,
       memoryCount: deps.memory.count(conversation.spaceId),
       memoryLimit: MEMORY_LIMIT,
       emojiMap: pc.emojiMap,
-      threadContext: pc.threadContext,
       threadChannelId: pc.threadChannelId,
       plainTimestamps: pc.plainTimestamps,
       moduleExtras: pc.moduleExtras,
@@ -215,7 +238,14 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     const toolContextBase = buildToolContextBase({ conversation, isPrivate, store: deps.store, memory: deps.memory, hosts: session.hosts });
 
-    fireHook(deps.hooks, "onTurnStart", { conversation, author: turn.initiator });
+    if (!turn.serverScan) fireHook(deps.hooks, "onTurnStart", { conversation, author: turn.initiator });
+
+    const checkpoint = (history: typeof messages, reset: boolean) => {
+      deps.store.save(conversation, reset
+        // Empty string freezes an empty prefix so the next turn cannot refetch pre-reset history.
+        ? { messages: [], initialThreadContext: "" }
+        : { messages: history, initialThreadContext: data.initialThreadContext ?? pc.threadContext ?? null });
+    };
 
     const result = await runLoop(messages, {
       model: deps.model,
@@ -231,12 +261,17 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       knownUsers: turn.knownUsers,
       toolContextBase,
       systemPrompt,
+      threadContext: pc.threadContext,
+      triggerImages: turn.triggerImages,
       memoryBlock,
       dequeue: drainQueue(turn),
-      isCancelled: () => turn.cancelRequested || !!session.isCancelled?.(),
-      onInterim: async (reply) => {
+      checkpoint,
+      onWrapUp: () => { turn.closing = true; },
+      abortSignal: turn.controller.signal,
+      isCancelled: () => turn.controller.signal.aborted || !!session.isCancelled?.(),
+      onInterim: turn.serverScan ? undefined : async (reply) => {
         fireHook(deps.hooks, "onInterim", { conversation, reply });
-        await session.deliver(reply);
+        await session.deliver({ ...reply, interim: true });
       },
       onToolsDispatched: (tools) => {
         fireHook(deps.hooks, "onToolsDispatched", { conversation, tools });
@@ -244,18 +279,8 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     });
 
     turn.owner = result.owner;
-    if (result.resetRequested) {
-      // reset_conversation tool ran: clear this conversation's stored history (durable memory is
-      // untouched). Applied here, after the turn, so it isn't clobbered by the normal save below.
-      deps.store.save(conversation, { messages: [], initialThreadContext: null });
-    } else {
-      // Freeze the surface's first-turn fetched context: once stored it's reused verbatim (stable
-      // prompt prefix, C11). Ports the old saveConversation, which persisted the turn's threadContext.
-      deps.store.save(conversation, {
-        messages: result.messages,
-        initialThreadContext: data.initialThreadContext ?? pc.threadContext ?? null,
-      });
-    }
+    turn.closing = true;
+    checkpoint(result.messages, !!result.resetRequested);
 
     if (result.cancelled) {
       fireHook(deps.hooks, "onCancelled", { conversation });
@@ -268,6 +293,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       return { status: "paused", pending: result.pending };
     }
 
+    if (turn.serverScan) return { status: "completed", reply: result.reply };
     await session.deliver(result.reply);
 
     // The deriver attributes to the LAST author (a mid-loop interjector if one spoke last), so the
@@ -276,9 +302,10 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     const turnEndCtx: TurnEndContext = {
       conversation,
       reply: result.reply,
-      toolUseCount: result.messages.filter((m) => m.role === "tool").length,
+      toolUseCount: result.reply.toolTrace.length,
       userTurnCount: result.messages.filter((m) => m.role === "user").length,
       history: result.messages,
+      authoredText: autoMod || turn.serverScan || result.resetRequested ? "" : turn.authoredText,
       authorId: turn.lastUserAuthor.userId,
       isPrivate,
       ...(lastAuthorPrincipal
@@ -293,10 +320,15 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     return { status: "completed", reply: result.reply };
   }
 
-  return {
+  const core: AgentCore = {
     async handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult> {
       const key = conversationKey(inbound.conversation);
       const active = activeTurns.get(key);
+      if (active?.closing || active?.controller.signal.aborted) {
+        // Delivery/pause is already underway. Re-enter with this message's own session and permissions.
+        await active.settled.promise;
+        return core.handleInbound(inbound, session);
+      }
       if (active) {
         active.queue.push(inbound);
         fireHook(deps.hooks, "onQueued", { conversation: inbound.conversation, inbound });
@@ -307,7 +339,11 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         initiator: inbound.author,
         owner: inbound.author,
         knownUsers: new Map(),
-        cancelRequested: false,
+        controller: new AbortController(),
+        settled: Promise.withResolvers<void>(),
+        authoredText: inbound.authoredText ?? inbound.text,
+        serverScan: inbound.serverScan,
+        triggerImages: triggerImages(inbound),
         queue: [],
         lastUserAuthor: inbound.author,
       };
@@ -318,15 +354,18 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
           inbound.conversation,
           turn,
           session,
-          inbound.text,
+          modelInput(inbound),
           inbound.mentionedUsers,
           autoMod,
           inbound.sentAt,
         );
       } catch (err) {
+        fireHook(deps.hooks, "onTurnError", { conversation: inbound.conversation });
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
+        for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
         activeTurns.delete(key);
+        turn.settled.resolve();
       }
     },
 
@@ -340,7 +379,9 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         initiator: resumption.by,
         owner: resumption.by,
         knownUsers: new Map(),
-        cancelRequested: false,
+        controller: new AbortController(),
+        settled: Promise.withResolvers<void>(),
+        authoredText: "",
         queue: [],
         lastUserAuthor: resumption.by,
       };
@@ -351,9 +392,12 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         // aren't in AUTO_MOD_ONLY_TOOLS, so this can't strand a paused auto-mod turn.
         return await runTurn(conversation, turn, session, formatResumptionAsUserTurn(resumption), undefined, false);
       } catch (err) {
+        fireHook(deps.hooks, "onTurnError", { conversation });
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
+        for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
         activeTurns.delete(key);
+        turn.settled.resolve();
       }
     },
 
@@ -362,10 +406,11 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       const turn = activeTurns.get(key);
       if (!turn) return { status: "no-active-turn" };
       if (!sameAuthor(turn.initiator, byAuthor)) return { status: "forbidden", owner: turn.initiator };
-      turn.cancelRequested = true;
+      turn.controller.abort();
       return { status: "cancelling" };
     },
   };
+  return core;
 }
 
 export type { PendingInteraction };

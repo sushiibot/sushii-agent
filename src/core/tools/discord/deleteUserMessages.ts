@@ -2,6 +2,8 @@
 // message cache (MessageCacheHost), the actual delete calls the Discord API (DiscordHost).
 import type { ToolEntry } from "../../contracts.ts";
 import "../hosts.ts";
+import { parseSeverity } from "../../../modules/moderation/enforcementGuard.ts";
+import { SEVERITY_PARAMETER } from "./enforcement.ts";
 
 export const deleteUserMessagesEntry: ToolEntry<"discord" | "messageCache"> = {
   name: "delete_user_messages",
@@ -13,14 +15,22 @@ export const deleteUserMessagesEntry: ToolEntry<"discord" | "messageCache"> = {
       type: "object",
       properties: {
         user_id: { type: "string", description: "Discord user ID whose messages to delete." },
-        channel_id: { type: "string", description: "The incident channel ID." },
+        channel_id: { type: "string", description: "The incident channel ID. Any other channel is refused." },
+        severity: SEVERITY_PARAMETER,
         limit: { type: "number", description: "Maximum number of messages to delete (default: 50, max: 100)." },
       },
-      required: ["user_id", "channel_id"],
+      required: ["user_id", "channel_id", "severity"],
     },
   },
   requiresHosts: ["discord", "messageCache"],
   async execute(input, ctx) {
+    const refusal = await ctx.discord.checkEnforcement({
+      userId: input.user_id as string,
+      channelId: String(input.channel_id),
+      severity: parseSeverity(input.severity),
+    });
+    if (refusal) return { content: refusal };
+
     const limit = Math.min((input.limit as number | undefined) ?? 50, 100);
     const candidates = await ctx.messageCache.findDeletableMessages({
       userId: input.user_id as string,

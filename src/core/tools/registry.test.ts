@@ -7,7 +7,7 @@ import { isAuthorized, spaceKey } from "../../orchestration/authz.ts";
 import { ALL_TOOL_ENTRIES, createToolRegistry, type ToolAvailability } from "./registry.ts";
 import "./hosts.ts";
 
-const AVAILABLE: ToolAvailability = { exa: true, grafanaBaseUrl: true, linear: true };
+const AVAILABLE: ToolAvailability = { exa: true, grafanaBaseUrl: true, linear: true, localDispatch: true };
 
 const ALL_CAPS: SurfaceCapabilities = {
   richComponents: true,
@@ -38,7 +38,7 @@ function fakeSession(hosts: ToolHosts, capabilities: SurfaceCapabilities = ALL_C
 
 // authorized: true so the exa/grafana/linear/host gates below can be tested independently of the
 // ops-triage authorization gate, which has its own dedicated tests further down.
-const SPACE = { surface: "discord" as const, spaceId: "guild1", authorized: true };
+const SPACE = { surface: "discord" as const, spaceId: "guild1", authorized: true, isOwner: true };
 
 function registry(availability: ToolAvailability = AVAILABLE) {
   return createToolRegistry(undefined, () => availability);
@@ -96,7 +96,7 @@ describe("CoreToolRegistry", () => {
   });
 
   test("ops-triage Grafana/Linear tools hidden from an unauthorized caller, even with credentials set", () => {
-    const names = registry().resolve(fakeSession({}), { ...SPACE, authorized: false }).map((e) => e.name);
+    const names = registry().resolve(fakeSession({}), { ...SPACE, authorized: false, isOwner: false }).map((e) => e.name);
 
     expect(names).not.toContain("search_logs");
     expect(names).not.toContain("get_trace");
@@ -171,12 +171,12 @@ describe("CoreToolRegistry", () => {
     expect(names).toContain("search_audit_log");
   });
 
-  test("the autonomous auto-mod driver keeps moderation-module tools even if moderationOn is left unset", () => {
-    const names = registry()
-      .resolve(fakeSession({ discord: {} as never }), { ...SPACE, autoMod: true })
-      .map((e) => e.name);
-    expect(names).toContain("add_automod_keyword");
-    expect(names).toContain("delete_automod_keyword");
+  test("auto-mod cannot change persistent configuration, ask questions, or use owner tools", () => {
+    const names = registry().resolve(fakeSession({ discord: {} as never }), { ...SPACE, autoMod: true }).map((e) => e.name);
+    for (const tool of ["memory", "update_server_context", "ask_question", "add_automod_keyword", "delete_automod_keyword", "search_logs"]) {
+      expect(names).not.toContain(tool);
+    }
+    expect(names).toContain("list_automod_rules");
   });
 });
 
@@ -214,15 +214,13 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
     expect(privateNonAuth).not.toContain("update_profile");
   });
 
-  // A team-trusted member is authorized for team + ops tools but must NOT reach update_profile
-  // (that stays behind the owner-DM gate — a trusted member is not the owner).
-  test("a trusted member (authorized, not owner) gets team + ops tools but never update_profile", () => {
+  test("a trusted member sees team_config but cannot invoke owner tools", () => {
     const names = registry()
       .resolve(fakeSession({}), { surface: "slack", spaceId: "C1", isOwner: false, isPrivate: true, authorized: true })
       .map((e) => e.name);
     expect(names).toContain("team_config");
-    expect(names).toContain("search_logs");
-    expect(names).toContain("file_linear_issue");
+    expect(names).not.toContain("search_logs");
+    expect(names).not.toContain("file_linear_issue");
     expect(names).not.toContain("update_profile");
   });
 
@@ -279,5 +277,24 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
         .map((e) => e.name);
       expect(names).toContain("team_config");
     });
+  });
+});
+
+describe("dispatch_local_task gating", () => {
+  const discord = () => fakeSession({ discord: {} as never });
+  const names = (space: Parameters<ReturnType<typeof registry>["resolve"]>[1], availability = AVAILABLE) =>
+    registry(availability).resolve(discord(), space).map((e) => e.name);
+
+  test("the owner sees it when the daemon token is configured", () => {
+    expect(names({ ...SPACE, isOwner: true })).toContain("dispatch_local_task");
+  });
+
+  test("a trusted (authorized) member who isn't the owner never sees it", () => {
+    expect(names({ ...SPACE, isOwner: false, authorized: true })).not.toContain("dispatch_local_task");
+  });
+
+  test("hidden when the token is unset or in auto-mod", () => {
+    expect(names({ ...SPACE, isOwner: true }, { ...AVAILABLE, localDispatch: false })).not.toContain("dispatch_local_task");
+    expect(names({ ...SPACE, isOwner: true, autoMod: true })).not.toContain("dispatch_local_task");
   });
 });

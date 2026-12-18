@@ -9,6 +9,7 @@ export const WRAP_UP_PROMPT =
 export const WRAP_UP_RETRY_PROMPT =
   "[System: Your last attempt didn't come through. Call submit_final_answer now with the complete write-up in the text field — that's the only way to respond. Only cite msg: references that already appear in this conversation's tool output.]";
 
+export const EMPTY_ANSWER_NOTICE = "I couldn't generate a usable reply. Please try again in a moment.";
 export const WRAP_UP_EMPTY_HISTORY = "(no text produced)";
 
 export function buildLimitNote(stopReason: StopReason): string {
@@ -23,7 +24,8 @@ export function buildBudgetWarning(remaining: number): string {
 /** Model text fit to show a user — internal preambles read as gibberish in Discord. */
 export function usableText(raw: string): string {
   const trimmed = raw.trim();
-  return trimmed.startsWith("[Internal:") ? "" : trimmed;
+  if (trimmed.startsWith("[Internal:") || trimmed === "(no response)") return "";
+  return trimmed.split("\n").every((line) => !line.trim() || line.trim() === "---") ? "" : trimmed;
 }
 
 /**
@@ -36,7 +38,7 @@ export function pushAssistantTurn(
   result: { text: string; toolCalls?: unknown[]; response: { messages: ModelMessage[] } },
 ): void {
   if (result.toolCalls?.length) {
-    messages.push({ role: "assistant", content: result.text.trim() || "(no response)" });
+    messages.push({ role: "assistant", content: usableText(result.text) || EMPTY_ANSWER_NOTICE });
   } else {
     messages.push(...result.response.messages);
   }
@@ -46,8 +48,8 @@ export function pushAssistantTurn(
 export function buildToolSummaryFallback(usedTools: { name: string }[], stopReason: StopReason): string {
   const cause = stopReason === "context" ? "ran out of room" : "hit the step limit";
   const names = [...new Set(usedTools.map((t) => t.name))];
-  const ran = names.length ? ` I ran: ${names.join(", ")}.` : "";
-  return `I ${cause} before I could write up what I found.${ran}`;
+  const attempted = names.length ? ` I requested ${names.join(", ")}. Check the results before repeating any action.` : "";
+  return `I ${cause} before I could write up what I found.${attempted}`;
 }
 
 export const SUBMIT_FINAL_ANSWER_TOOL_NAME = "submit_final_answer";
@@ -123,21 +125,4 @@ export function extractSubmittedAnswer(
   }
 
   return "";
-}
-
-const REASONING_SALVAGE_PREFIX =
-  "I couldn't put together a proper write-up before running out of steps. What follows are raw, unreviewed investigation notes — they may contain dead ends, wrong guesses, or hypotheses I ended up ruling out. Treat this as a starting point, not a finding:\n\n";
-
-/**
- * Wraps raw model reasoning as a last-resort answer. Deliberately never appends a
- * "Recommended action" line — the reasoning may name real users inside hypotheses the model
- * later retracted, and a bolded recommendation reads as a conclusion even when it isn't one.
- */
-export function buildReasoningSalvage(reasoningText: string, maxLength = 3500): string {
-  const trimmed = reasoningText.trim();
-  if (!trimmed) return "";
-
-  const budget = maxLength - REASONING_SALVAGE_PREFIX.length;
-  const body = trimmed.length > budget ? `${trimmed.slice(0, Math.max(0, budget - 1))}…` : trimmed;
-  return `${REASONING_SALVAGE_PREFIX}${body}`;
 }

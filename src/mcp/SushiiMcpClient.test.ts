@@ -116,3 +116,28 @@ describe("SushiiMcpClient connection reuse", () => {
     expect(log.connects).toBe(0);
   });
 });
+
+test("a cancelled lookup leaves the shared connection usable without retry", async () => {
+  const log = { created: 0, connects: 0, closes: 0 };
+  const controller = new AbortController();
+  let attempts = 0;
+  const client = new SushiiMcpClient("http://x", "tok", {
+    createClient: () => fakeConnection(log, async () => {
+      if (++attempts === 1) { controller.abort(); throw new Error("cancelled"); }
+      return textResult([]);
+    }),
+  });
+  await expect(client.getGuildRecentCases({ guild_id: "g" }, controller.signal)).rejects.toThrow("cancelled");
+  expect(attempts).toBe(1);
+  expect(await client.getGuildRecentCases({ guild_id: "g" })).toEqual([]);
+  expect(log).toMatchObject({ connects: 1, closes: 0 });
+});
+
+test("MCP error responses are not mistaken for empty case histories", async () => {
+  const log = { created: 0, connects: 0, closes: 0 };
+  const client = new SushiiMcpClient("http://x", "tok", {
+    createClient: () => fakeConnection(log, async () => ({ ...textResult([]), isError: true })),
+  });
+  await expect(client.getGuildRecentCases({ guild_id: "g" })).rejects.toThrow("MCP lookup failed");
+  expect(log).toMatchObject({ connects: 1, closes: 0 });
+});

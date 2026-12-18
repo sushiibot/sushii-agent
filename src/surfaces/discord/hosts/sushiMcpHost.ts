@@ -32,13 +32,13 @@ export class SushiMcpHost {
     this.client = getSharedClient(baseUrl, token);
   }
 
-  async getUserModHistory(args: { userId: string; limit?: number; beforeCaseId?: string }) {
+  async getUserModHistory(args: { userId: string; limit?: number; beforeCaseId?: string }, signal?: AbortSignal) {
     const cases = await this.client.getUserModHistory({
       guild_id: this.guildId,
       user_id: args.userId,
       limit: args.limit,
       before_case_id: args.beforeCaseId,
-    });
+    }, signal);
     return cases.map((c) => ({
       caseId: c.caseId,
       action: c.action,
@@ -50,8 +50,8 @@ export class SushiMcpHost {
     }));
   }
 
-  async getUserCrossServerBans(userId: string) {
-    const bans = await this.client.getUserCrossServerBans({ user_id: userId });
+  async getUserCrossServerBans(userId: string, signal?: AbortSignal) {
+    const bans = await this.client.getUserCrossServerBans({ user_id: userId }, signal);
     return bans.map((b) => ({
       guildId: b.guildId,
       guildName: b.guildName ?? undefined,
@@ -62,8 +62,8 @@ export class SushiMcpHost {
     }));
   }
 
-  async getGuildRecentCases(limit?: number) {
-    const cases = await this.client.getGuildRecentCases({ guild_id: this.guildId, limit });
+  async getGuildRecentCases(limit?: number, signal?: AbortSignal) {
+    const cases = await this.client.getGuildRecentCases({ guild_id: this.guildId, limit }, signal);
     return cases.map((c) => ({
       caseId: c.caseId,
       action: c.action,

@@ -100,3 +100,12 @@ test("assertExactTools disposes and throws on an unexpected tool set", () => {
   expect(() => assertExactTools(session(["read", "edit"], ["read"]), ["edit", "read"], "wiki-sync")).toThrow("unexpected pi tool set");
   expect(disposed).toBe(2);
 });
+
+test("caps output against the provider's completion ceiling, rejects invalid configured budgets", async () => {
+  serve(async () => Response.json({ data: [{ id: "vendor/limited", context_length: 128000, top_provider: { max_completion_tokens: 4096 } }] }));
+  const info = await resolveModelInfo("vendor/limited", 0);
+  expect(maxOutputTokensFor(info.contextWindow, 65536, info.maxCompletionTokens)).toBe(4096);
+  for (const budget of [0, -1, NaN, Infinity]) {
+    expect(() => maxOutputTokensFor(128000, budget)).toThrow("Invalid wiki output token budget");
+  }
+});

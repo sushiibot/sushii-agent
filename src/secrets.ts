@@ -19,6 +19,7 @@ const schema = z.object({
   BUZZ_PRIVATE_KEY: optional,
   GRAFANA_API_TOKEN: optional,
   LINEAR_API_KEY: optional,
+  LOCAL_DISPATCH_TOKEN: optional,
 });
 
 export type Secrets = Readonly<z.infer<typeof schema>>;

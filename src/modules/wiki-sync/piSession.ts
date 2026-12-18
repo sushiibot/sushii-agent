@@ -1,13 +1,14 @@
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { type Span, SpanStatusCode } from "@opentelemetry/api";
 import { config } from "../../config.ts";
 import { getLogger } from "../../logger.ts";
 import { secrets } from "../../secrets.ts";
 import { tracer } from "../../telemetry.ts";
 import { assertExactTools, autoCompactionSettings, maxOutputTokensFor, resolveModelInfo } from "./piShared.ts";
+import { wikiContext, wikiToolPolicy } from "./toolPolicy.ts";
 import { createEmbedAttachmentTool } from "./embedTool.ts";
 import type { WikiRepo } from "./git.ts";
-import { commitAndPush } from "./git.ts";
+import { commitAndPush, withCleanWikiCheckout } from "./git.ts";
 import { findBrokenLinks } from "./linkCheck.ts";
 import { WIKI_SYNC_SYSTEM_PROMPT } from "./prompt.ts";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
@@ -18,13 +19,11 @@ const sessionLogger = getLogger("wiki-sync:pi:session");
 const PROVIDER_ID = "sushii-openrouter";
 const WIKI_SYNC_TOOLS = ["read", "edit", "write", "grep", "find", "ls", "commit_and_push", "embed_attachment"];
 
-// How many times to re-prompt a session that comes back with no text, no thinking, and no tool
-// calls at all -- distinct from pi-coding-agent's own auto_retry (which only covers transient
-// provider errors like rate limits/overloads). A stop-with-nothing completion isn't retryable by
-// that logic since it isn't an error, so left alone the session just ends with nothing done.
+// Bound a looping session across all retries, including automatic tool continuations.
+const MAX_TURNS = 128;
 const MAX_EMPTY_TURN_RETRIES = 2;
 const CONTINUE_NUDGE_PROMPT =
-  "Your last response had no text and made no tool calls. If you're not finished, continue working. If you are finished, call commit_and_push (or explain in text why there's nothing to change).";
+  "Your last response had no final text. If you're not finished, continue working. If you are finished, call commit_and_push (or explain in text why there's nothing to change).";
 
 /** Log lifecycle metadata only; prompts, model text and tool payloads can contain messages. */
 function logSessionEvent(log: ReturnType<typeof getLogger>, event: AgentSessionEvent): void {
@@ -41,32 +40,11 @@ function logSessionEvent(log: ReturnType<typeof getLogger>, event: AgentSessionE
         "tool call finished",
       );
       break;
-    case "message_update":
-      switch (event.assistantMessageEvent.type) {
-        case "thinking_end":
-          log.info("thinking completed");
-          break;
-        case "text_end":
-          log.info("text completed");
-          break;
-        // "length" here is the tell for a response getting cut off by the provider's max_tokens
-        // cap (see WIKI_SYNC_MAX_OUTPUT_TOKENS) -- previously indistinguishable from a clean
-        // "nothing to commit" finish since neither logged anything on their own.
-        case "done":
-          log.info({ reason: event.assistantMessageEvent.reason }, "turn done");
-          break;
-        case "error":
-          log.error({ reason: event.assistantMessageEvent.reason }, "turn errored");
-          break;
-      }
+    case "turn_end":
+      if (event.message.role === "assistant") log.info({ reason: event.message.stopReason }, "turn done");
       break;
   }
 }
-
-// The model's actual creator (per OTel's gen_ai.provider.name registry, which lists "deepseek"
-// as a well-known value) -- distinct from PROVIDER_ID, which just names our internal routing
-// registration through OpenRouter and has no standard slot to go in.
-const GEN_AI_PROVIDER_NAME = "deepseek";
 
 /**
  * Mirrors session events into OTel child spans nested under the caller's active span (the
@@ -89,11 +67,13 @@ function createSessionSpans() {
   const toolSpans = new Map<string, Span>();
   let turnSpan: Span | null = null;
 
-  function endTurn(usage: { input: number; output: number } | undefined, finishReason: string, isError: boolean): void {
+  function endTurn(usage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined, finishReason: string, isError: boolean): void {
     if (!turnSpan) return;
     turnSpan.setAttribute("gen_ai.response.finish_reasons", [finishReason]);
     if (usage) {
-      turnSpan.setAttribute("gen_ai.usage.input_tokens", usage.input);
+      turnSpan.setAttribute("gen_ai.usage.input_tokens", usage.input + usage.cacheRead + usage.cacheWrite);
+      turnSpan.setAttribute("gen_ai.usage.cache_read.input_tokens", usage.cacheRead);
+      turnSpan.setAttribute("gen_ai.usage.cache_creation.input_tokens", usage.cacheWrite);
       turnSpan.setAttribute("gen_ai.usage.output_tokens", usage.output);
     }
     if (isError) {
@@ -110,11 +90,17 @@ function createSessionSpans() {
             attributes: {
               "gen_ai.operation.name": "chat",
               "gen_ai.request.model": config.wikiSync.model,
-              "gen_ai.provider.name": GEN_AI_PROVIDER_NAME,
+              "gen_ai.provider.name": config.wikiSync.model.includes("/") ? config.wikiSync.model.split("/")[0] : "openrouter",
             },
           });
           break;
         case "turn_end":
+          // Pi need not forward terminal stream updates. The final assistant message
+          // carries usage for both successful and failed completions.
+          if (event.message.role === "assistant") {
+            const { usage, stopReason } = event.message;
+            endTurn(usage, stopReason, stopReason === "error" || stopReason === "aborted");
+          }
           turnSpan?.end();
           turnSpan = null;
           break;
@@ -142,16 +128,6 @@ function createSessionSpans() {
           }
           break;
         }
-        case "message_update":
-          // "length" is the max_tokens-truncation tell -- see WIKI_SYNC_MAX_OUTPUT_TOKENS.
-          if (event.assistantMessageEvent.type === "done") {
-            const { reason, message } = event.assistantMessageEvent;
-            endTurn(message.usage, reason, false);
-          } else if (event.assistantMessageEvent.type === "error") {
-            const { reason, error } = event.assistantMessageEvent;
-            endTurn(error.usage, reason, true);
-          }
-          break;
       }
     },
     /** Safety net: closes any span left open by an error path that skips its matching *_end event. */
@@ -188,12 +164,20 @@ export async function runWikiSyncSession(opts: { repo: WikiRepo; prompt: string;
   const commitAndPushTool = defineTool({
     name: "commit_and_push",
     label: "Commit & Push",
+    executionMode: "sequential",
     description:
       "Stage all changes in the wiki repo, commit with the given message, and push to origin. Call this once, after all edits (including your changelog entry) are done.",
     parameters: Type.Object({
       message: Type.String({ description: "Commit message describing what changed and why." }),
     }),
     execute: async (_toolCallId, params) => {
+      if (commitSha || commitError) {
+        return {
+          content: [{ type: "text" as const, text: "A push was already attempted. End this session." }],
+          details: { sha: commitSha },
+          isError: true,
+        };
+      }
       // Deterministic check, not a prompted "double check your relative links" instruction --
       // there's no human review before this pushes, so a model that forgets (or checks the
       // wrong path) would otherwise ship a dead link straight to the wiki. Blocks the commit
@@ -273,12 +257,17 @@ export async function runWikiSyncSession(opts: { repo: WikiRepo; prompt: string;
   // OpenRouter's dashboard/activity view -- no manual id plumbing needed here.
   // Independent of the main agent's model: wiki-sync now reads image/PDF attachments
   // materialized into the inbox, so its model must accept image input.
-  const contextWindow = (await resolveModelInfo(config.wikiSync.model, modelRuntime.getModel("openrouter", config.wikiSync.model)?.contextWindow ?? 0)).contextWindow;
+  const known = modelRuntime.getModel("openrouter", config.wikiSync.model);
+  const fallback = config.wikiSync.model === "deepseek/deepseek-v4.1-flash" ? config.wikiSync.contextLimit : 0;
+  const info = await resolveModelInfo(config.wikiSync.model, known?.contextWindow ?? fallback);
+  const { contextWindow } = info;
+  const image = info.resolved ? info.image : known?.input.includes("image") ?? Boolean(fallback);
+  if (!image) throw new Error(`Wiki model ${config.wikiSync.model} requires image input for attachments`);
   // Capped against the resolved contextWindow, not used as-is -- config.wikiSync.maxOutputTokens
   // is a per-turn output budget we control, not the model's own max_completion_tokens (which
   // OpenRouter reports as equal to its context window for this model; sending that directly as
   // max_tokens is what made every prompt + max_tokens combination overflow the real ceiling).
-  const maxTokens = maxOutputTokensFor(contextWindow, config.wikiSync.maxOutputTokens);
+  const maxTokens = maxOutputTokensFor(contextWindow, config.wikiSync.maxOutputTokens, info.maxCompletionTokens ?? known?.maxTokens);
   modelRuntime.registerProvider(PROVIDER_ID, {
     name: "sushii OpenRouter",
     baseUrl: config.openaiBaseUrl,
@@ -302,30 +291,30 @@ export async function runWikiSyncSession(opts: { repo: WikiRepo; prompt: string;
   const model = modelRuntime.getModel(PROVIDER_ID, config.wikiSync.model);
   if (!model) throw new Error(`wiki-sync model ${PROVIDER_ID}/${config.wikiSync.model} failed to register`);
 
-  // AGENTS.md at the wiki repo's root, if the maintainer added one, is picked up automatically
-  // here — DefaultResourceLoader walks up from cwd (the repo checkout) discovering context
-  // files, letting wiki maintainers tune tone/scope/conventions by editing their own repo, no
-  // sushii-agent redeploy needed. It doesn't compete with systemPromptOverride below; Pi injects
-  // discovered context files as their own section alongside the custom system prompt.
-  //
-  // The walk itself doesn't stop at the repo boundary (verified against Pi's own source) — it
-  // continues up the real filesystem to /, so without this filter an AGENTS.md placed anywhere
-  // above the clone (e.g. accidentally added to this app's own image) would silently join the
-  // context too. Filtering to paths under the repo keeps only what the wiki maintainer controls.
-  const repoRoot = resolve(opts.repo.dir);
-  const loader = new DefaultResourceLoader({
-    cwd: opts.repo.dir,
-    agentDir: config.wikiSync.agentDir,
-    systemPromptOverride: () => WIKI_SYNC_SYSTEM_PROMPT,
-    agentsFilesOverride: (base) => ({
-      agentsFiles: base.agentsFiles.filter((f) => resolve(f.path) === repoRoot || resolve(f.path).startsWith(repoRoot + sep)),
-    }),
-  });
-  await loader.reload();
-
+  // The checkout contains model-written files. Never execute its extensions or load
+  // supplemental system prompts, project settings, prompts or skills from it.
   const settingsManager = SettingsManager.inMemory({
     compaction: autoCompactionSettings([model]),
   });
+  const agentsFiles = await wikiContext(opts.repo.dir);
+  const loader = new DefaultResourceLoader({
+    cwd: opts.repo.dir,
+    agentDir: config.wikiSync.agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    systemPrompt: WIKI_SYNC_SYSTEM_PROMPT,
+    appendSystemPrompt: [],
+    agentsFilesOverride: () => ({ agentsFiles }),
+    extensionFactories: [wikiToolPolicy(opts.repo.dir, opts.inboxDir)],
+  });
+  await loader.reload();
+  if (loader.getExtensions().errors.length || !loader.getExtensions().extensions.some((e) => e.handlers.has("tool_call"))) {
+    throw new Error("Could not load wiki filesystem policy");
+  }
 
   const { session } = await createAgentSession({
     cwd: opts.repo.dir,
@@ -344,57 +333,39 @@ export async function runWikiSyncSession(opts: { repo: WikiRepo; prompt: string;
   const eventLog = sessionLogger.child({ wikiId: opts.wikiId });
   const spans = createSessionSpans();
   let finalText = "";
-  // Reset before each session.prompt() call below (initial + continue-nudge retries) so a prior
-  // attempt's activity doesn't mask the next attempt coming back empty too.
-  let turnHadActivity = false;
+  let stopReason: string | undefined;
+  let turns = 0;
   session.subscribe((event: AgentSessionEvent) => {
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      finalText += event.assistantMessageEvent.delta ?? "";
-    }
-    if (
-      event.type === "tool_execution_start" ||
-      (event.type === "message_update" &&
-        (event.assistantMessageEvent.type === "text_delta" || event.assistantMessageEvent.type === "thinking_delta"))
-    ) {
-      turnHadActivity = true;
+    if (event.type === "turn_start" && ++turns > MAX_TURNS) void session.abort();
+    // Pi resolves prompt() even on some errors. Only the final assistant turn counts:
+    // tool calls, private reasoning and intermediate text cannot stand in for completion.
+    if (event.type === "turn_end" && event.message.role === "assistant") {
+      stopReason = event.message.stopReason;
+      finalText = event.message.content.map((c) => c.type === "text" ? c.text : "").join("").trim();
     }
     logSessionEvent(eventLog, event);
     spans.handle(event);
   });
 
   try {
-    await session.prompt(opts.prompt);
-
-    // pi-coding-agent's own auto_retry only covers transient provider errors (rate limits,
-    // overloads) -- a completion that stops with literally nothing (no text, no thinking, no
-    // tool call) isn't an error from its point of view, so it ends the session as if the turn
-    // were legitimately finished. Left alone this looks identical to "nothing needed syncing"
-    // and sweep.ts advances its watermark past messages that were never actually looked at.
-    for (let attempt = 0; attempt < MAX_EMPTY_TURN_RETRIES && !turnHadActivity && !commitError; attempt++) {
-      logger.warn({ wikiId: opts.wikiId, runId: opts.runId, attempt: attempt + 1 }, "empty turn from provider, nudging session to continue");
-      turnHadActivity = false;
-      await session.prompt(CONTINUE_NUDGE_PROMPT);
-    }
+    return await withCleanWikiCheckout(opts.repo, async () => {
+      for (let attempt = 0; attempt <= MAX_EMPTY_TURN_RETRIES; attempt++) {
+        stopReason = undefined;
+        finalText = "";
+        await session.prompt(attempt ? CONTINUE_NUDGE_PROMPT : opts.prompt);
+        if (commitError) throw commitError;
+        // A confirmed push is durable even if the post-push summary is interrupted.
+        if (commitSha) break;
+        if (turns > MAX_TURNS) throw new Error("Wiki session exceeded its turn limit");
+        if (stopReason !== "stop") throw new Error(`Wiki session failed to finish (${stopReason ?? "missing response"})`);
+        if (finalText) break;
+      }
+      if (!commitSha && !finalText) throw new Error("Wiki session produced no final response");
+      logger.info({ wikiId: opts.wikiId, commitSha, turns }, "session finished");
+      return { finalText, commitSha };
+    }, () => Boolean(commitSha));
   } finally {
     spans.endAll();
     session.dispose();
   }
-
-  logger.info({ wikiId: opts.wikiId, commitSha, hadActivity: turnHadActivity }, "session finished");
-
-  // Surface a failed push as a thrown error rather than a successful-looking result — tool
-  // execution errors are reported back to the model as a turn result, not rethrown out of
-  // session.prompt(), so without this a failed push would look identical to "sweep succeeded,
-  // nothing to commit" and the caller would advance its watermark past messages that were
-  // never actually synced.
-  if (commitError) throw commitError;
-
-  // Still empty after every nudge -- treat like the commit-error path above: throw instead of
-  // returning a quiet no-op, so sweep.ts's watermark stays put and this batch is retried on the
-  // next sweep rather than silently marked processed.
-  if (!turnHadActivity) {
-    throw new Error(`wiki-sync session for wiki ${opts.wikiId} produced no output after ${MAX_EMPTY_TURN_RETRIES} continue-nudges`);
-  }
-
-  return { finalText, commitSha };
 }

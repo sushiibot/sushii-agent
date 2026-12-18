@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { resolveGitAuth } from "./git.ts";
+import { resolveGitAuth, wikiGit } from "./git.ts";
 
 let originalSshAuthSock: string | undefined;
 
@@ -17,7 +17,12 @@ describe("resolveGitAuth", () => {
     process.env["SSH_AUTH_SOCK"] = "/tmp/fake-agent-sock";
     const auth = resolveGitAuth("ssh://git@example.com:2222/org/repo.git");
     expect(auth.env["GIT_SSH_COMMAND"]).toContain("ssh");
-    expect(auth.configPairs).toEqual([]);
+    expect(auth.env.GIT_CONFIG_COUNT).toBeUndefined();
+  });
+
+  test("simple-git accepts the fixed SSH transport command without connecting", async () => {
+    process.env["SSH_AUTH_SOCK"] = "/tmp/fake-agent-sock";
+    expect((await wikiGit(process.cwd(), "ssh://git@example.org/wiki.git").version()).installed).toBe(true);
   });
 
   test("ssh:// throws when SSH_AUTH_SOCK is not set", () => {
@@ -27,11 +32,9 @@ describe("resolveGitAuth", () => {
 
   test("https:// builds a Basic auth header from the token, not embedded in the URL", () => {
     const auth = resolveGitAuth("https://example.com/org/repo.git", "my-token");
-    expect(auth.env).toEqual({});
-    expect(auth.configPairs.length).toBe(1);
-    const [key, value] = auth.configPairs[0]!;
-    expect(key).toBe("http.extraHeader");
-    expect(value).toBe(`Authorization: Basic ${Buffer.from("oauth2:my-token").toString("base64")}`);
+    expect(auth.env.GIT_CONFIG_COUNT).toBe("1");
+    expect(auth.env.GIT_CONFIG_KEY_0).toBe("http.https://example.com/org/repo.git.extraHeader");
+    expect(auth.env.GIT_CONFIG_VALUE_0).toBe(`Authorization: Basic ${Buffer.from("oauth2:my-token").toString("base64")}`);
   });
 
   test("https:// throws when WIKI_SYNC_HTTPS_TOKEN is not set", () => {

@@ -54,3 +54,9 @@ describe("memoryDeriver — lastUserText", () => {
     expect(lastUserText(history)).toBe("");
   });
 });
+
+test("extraction bounds length and importance and removes duplicate facts", () => {
+  expect(parseFacts(JSON.stringify({ facts: [
+    { content: "same", importance: 7 }, { content: " same " }, { content: "x".repeat(501) },
+  ] }))).toEqual([{ content: "same", importance: 1 }]);
+});

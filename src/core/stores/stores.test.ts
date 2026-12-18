@@ -26,6 +26,8 @@ describe("SqliteConversationStore", () => {
     store.save(ref, { messages, initialThreadContext: "some context" });
 
     expect(store.load(ref)).toEqual({ messages, initialThreadContext: "some context" });
+    store.save(ref, { messages: [], initialThreadContext: "" });
+    expect(store.load(ref)).toEqual({ messages: [], initialThreadContext: "" });
   });
 
   test("persists full history without capping (compaction owns the budget)", () => {

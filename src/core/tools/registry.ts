@@ -13,6 +13,7 @@ import { DISCORD_TOOL_ENTRIES } from "./discord/tools.ts";
 import { deleteUserMessagesEntry } from "./discord/deleteUserMessages.ts";
 import { FS_TOOL_ENTRIES } from "./fs/tools.ts";
 import { TEAM_TOOL_ENTRIES } from "./team/tools.ts";
+import { LOCAL_DISPATCH_TOOL_ENTRIES } from "./localDispatch/tools.ts";
 
 export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...MESSAGE_CACHE_TOOL_ENTRIES,
@@ -22,6 +23,7 @@ export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...DISCORD_TOOL_ENTRIES,
   ...FS_TOOL_ENTRIES,
   ...TEAM_TOOL_ENTRIES,
+  ...LOCAL_DISPATCH_TOOL_ENTRIES,
   deleteUserMessagesEntry,
 ];
 
@@ -31,6 +33,10 @@ const AUTO_MOD_ONLY_TOOLS = new Set(["timeout_member", "delete_user_messages", "
  *  longer implies it — a guild that opts out of moderation loses these along with the auto-mod
  *  trigger and prompt lines, not just chat access. */
 const MODERATION_MODULE_TOOLS = new Set(["list_automod_rules", "add_automod_keyword", "delete_automod_keyword", "search_audit_log"]);
+const AUTOMOD_EXCLUDED = new Set([
+  "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
+  "add_automod_keyword", "delete_automod_keyword",
+]);
 const EXA_TOOLS = new Set(["web_search", "fetch_url_content"]);
 const GRAFANA_TOOLS = new Set(["search_logs", "get_trace"]);
 const LINEAR_TOOLS = new Set(["file_linear_issue", "get_issue_status", "list_triaged_issues"]);
@@ -42,6 +48,7 @@ export interface ToolAvailability {
   exa: boolean;
   grafanaBaseUrl: boolean;
   linear: boolean;
+  localDispatch: boolean;
 }
 
 function defaultAvailability(): ToolAvailability {
@@ -49,6 +56,7 @@ function defaultAvailability(): ToolAvailability {
     exa: !!secrets.EXA_API_KEY,
     grafanaBaseUrl: !!config.grafanaBaseUrl,
     linear: !!(secrets.LINEAR_API_KEY && config.linearTeamId),
+    localDispatch: !!secrets.LOCAL_DISPATCH_TOKEN,
   };
 }
 
@@ -74,22 +82,21 @@ export class CoreToolRegistry implements ToolRegistry {
     const moderationOn = space.moderationOn ?? false;
     const a = this.availability();
 
-    // Ops-triage tools gate on `authorized` (owner OR a team-trusted member) but NOT on DM —
-    // authorized callers use them from guild channels too. update_profile stays owner-DM-first
-    // (editing the personal profile shouldn't surface in a shared channel, and a trusted member
-    // must not reach it).
+    // Match the execution-time owner check so trusted members never see unusable ops tools.
     const profileAllowed = space.isOwner === true && space.isPrivate === true;
-    const opsOwnerAllowed = space.authorized === true;
+    const opsOwnerAllowed = !autoMod && space.isOwner === true;
 
     return this.entries
       .filter((entry) => hostsSatisfied(entry, session.hosts) && capabilitiesSatisfied(entry, session))
+      .filter((entry) => !autoMod || !AUTOMOD_EXCLUDED.has(entry.name))
       .filter((entry) => autoMod || !AUTO_MOD_ONLY_TOOLS.has(entry.name))
       .filter((entry) => moderationOn || autoMod || !MODERATION_MODULE_TOOLS.has(entry.name))
       .filter((entry) => a.exa || !EXA_TOOLS.has(entry.name))
       .filter((entry) => opsOwnerAllowed || !(GRAFANA_TOOLS.has(entry.name) || LINEAR_TOOLS.has(entry.name)))
       .filter((entry) => a.grafanaBaseUrl || !GRAFANA_TOOLS.has(entry.name))
       .filter((entry) => a.linear || !LINEAR_TOOLS.has(entry.name))
-      .filter((entry) => entry.name !== "team_config" || (!autoMod && opsOwnerAllowed))
+      .filter((entry) => entry.name !== "team_config" || (!autoMod && space.authorized === true))
+      .filter((entry) => entry.name !== "dispatch_local_task" || (!autoMod && space.isOwner === true && a.localDispatch))
       // Core-profile editing is DM-first: available only in a personal/DM space (owner-only once the
       // registry is configured); per-environment / per-user guild profiles are a deferred follow-up.
       .filter((entry) => entry.name !== "update_profile" || profileAllowed);

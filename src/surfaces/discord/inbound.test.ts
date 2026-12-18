@@ -26,3 +26,26 @@ describe("mentionsBot", () => {
     expect(mentionsBot(mentions({}), BOT, false)).toBe(false);
   });
 });
+
+test("a captioned image carries the parent channel and message IDs for inspect_image", async () => {
+  const { buildTriggerText } = await import("./inbound.ts");
+  const query = buildTriggerText({
+    botId: BOT, rawContent: "<@900> what does this mean?", emojiMap: {}, authorId: "1", authorUsername: "alice", replyContext: "",
+    source: { channelId: "222", messageId: "333", attachments: [{ name: "screen.png", image: true }] },
+  });
+  expect(query).toContain("msg:222/333");
+  expect(query).toContain('image "screen.png"');
+  expect(query).toEndWith("what does this mean?");
+});
+
+test("a bare ping on an image asks about the image without starting a moderation investigation", async () => {
+  const { buildTriggerText } = await import("./inbound.ts");
+  const query = buildTriggerText({
+    botId: BOT, rawContent: "<@900>", emojiMap: {}, authorId: "1", authorUsername: "alex", replyContext: "",
+    resolveBarePing: () => "Forwarded deployment notice",
+    source: { channelId: "222", messageId: "333", imageCount: 1, attachments: [] },
+  });
+  expect(query).toContain("Forwarded deployment notice");
+  expect(query).toContain("explain the attached image");
+  expect(query).not.toContain("moderator");
+});

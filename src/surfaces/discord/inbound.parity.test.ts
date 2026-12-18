@@ -6,7 +6,7 @@ import { buildTriggerText } from "./inbound.ts";
 // fallback → "[Message from USERNAME (<@ID>)]" wrapper, with replyContext prepended). This must not
 // drift: the core relays InboundMessage.text verbatim into the model turn.
 const BARE =
-  "[No message text — review the recent activity shown in your context, investigate anything unclear or needing moderator attention, and summarize what's going on. If nothing needs attention, say so briefly.]";
+  "[No message text — briefly explain the quoted message or recent conversation. If there is no clear subject, ask what the user wants help with.]";
 
 describe("buildTriggerText golden parity", () => {
   test("plain mention (resolveBarePing is never invoked)", () => {

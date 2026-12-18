@@ -18,5 +18,6 @@ ${DISCORD_FORMATTING}${DISCORD_TONE}- Use the server's custom emojis (injected b
 
 /** Which persona a guild uses. Unset keeps the moderation persona, matching configs written before this field existed. */
 export function guildBehavior(cfg: Pick<GuildConfig, "promptTemplate">): string {
-  return cfg.promptTemplate === "general" ? GENERAL_BEHAVIOR : BEHAVIOR_INSTRUCTIONS;
+  const persona = cfg.promptTemplate === "general" ? GENERAL_BEHAVIOR : BEHAVIOR_INSTRUCTIONS;
+  return persona + `\n\nThe request source identifies where the user spoke. The response thread may be new. For "above", use the visible messages first, then fetch_channel_messages with channel_id from the request source and before set to that message ID. Read images already supplied directly. Only if a needed image is missing, use inspect_image with messages containing the actual channel_id and message_id. Do not infer image content from filenames. If the user asks what you meant, explain your previous answer directly.`;
 }

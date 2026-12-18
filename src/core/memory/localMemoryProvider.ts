@@ -1,34 +1,34 @@
 import type { MemoryEntry, MemoryProvider, SpaceMemoryStore } from "../contracts.ts";
 import { getLogger } from "../../logger.ts";
+import { renderMemoryBlock } from "./renderMemoryBlock.ts";
 import { memoryBanks } from "./banks.ts";
 
 const logger = getLogger("core/memory/local");
 
-const DEFAULT_TOKEN_BUDGET = 800;
 const DEFAULT_MAX_ITEMS = 6;
-const CHARS_PER_TOKEN = 4;
-const BLOCK_LABEL = "## Relevant memory";
+const MAX_QUERY_TERMS = 16;
+
+// Proactive retrieval gets a whole chat message, unlike the explicit FTS search tool.
+// Strip author metadata and quote individual terms so punctuation, operators and unrelated
+// words in a question don't turn a valid hit into a syntax error or an impossible AND.
+function recallQuery(text: string): string {
+  const body = text.replace(/^\[Message from [^\n]*\]\r?\n/gm, "");
+  const terms = new Set<string>();
+  for (const [word] of body.matchAll(/[\p{L}\p{N}]+/gu)) {
+    if (word.length > 64) continue;
+    const term = word.toLowerCase();
+    if (/^(a|an|and|are|do|for|how|i|in|is|it|my|of|on|or|the|to|we|what|you)$/.test(term)) continue;
+    terms.add(`"${term}"*`);
+    if (terms.size === MAX_QUERY_TERMS) break;
+  }
+  return [...terms].join(" OR ");
+}
 
 function deriveTitle(text: string): string {
   const firstLine = text.trim().split(/\r?\n/, 1)[0] ?? "";
   const words = firstLine.split(/\s+/).filter(Boolean).slice(0, 6);
   const title = words.join(" ");
   return title.length > 0 ? title : "memory";
-}
-
-function renderItem(entry: MemoryEntry): string {
-  // Collapse whitespace in both fields: a title with `\n## ...` could otherwise forge a
-  // section in the system prompt this block is injected into.
-  const title = entry.title.replace(/\s+/g, " ").trim();
-  const content = entry.content.replace(/\s+/g, " ").trim();
-  return `- ${title}: ${content}`;
-}
-
-// Trim a rendered line to `maxChars`, appending an ellipsis so truncation is visible.
-function truncateLine(line: string, maxChars: number): string {
-  if (line.length <= maxChars) return line;
-  if (maxChars <= 1) return "…";
-  return `${line.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 /**
@@ -43,11 +43,10 @@ export function createLocalMemoryProvider(store: SpaceMemoryStore): MemoryProvid
       if (deadlineMs <= 0) return null;
       const banks = memoryBanks(scope).read;
       if (banks.length === 0) return null;
-      const q = query.trim();
+      const q = recallQuery(query);
       if (q.length === 0) return null;
 
       const maxItems = DEFAULT_MAX_ITEMS;
-      const budget = tokenBudget ?? DEFAULT_TOKEN_BUDGET;
 
       // Read each bank (the store treats the bank as its "space" key), then merge in read-bank
       // order — individual bucket first (its hits are the priority), space-general after. Dedupe by
@@ -56,7 +55,6 @@ export function createLocalMemoryProvider(store: SpaceMemoryStore): MemoryProvid
       const hits: MemoryEntry[] = [];
       for (const bank of banks) {
         if (hits.length >= maxItems) break;
-        // FTS5 can throw on query metacharacters in raw user text; degrade past that bank.
         let bankHits: MemoryEntry[];
         try {
           bankHits = store.search(bank, q, maxItems);
@@ -72,35 +70,7 @@ export function createLocalMemoryProvider(store: SpaceMemoryStore): MemoryProvid
           if (hits.length >= maxItems) break;
         }
       }
-      if (hits.length === 0) return null;
-
-      const lines: string[] = [BLOCK_LABEL];
-      let usedChars = BLOCK_LABEL.length;
-      const budgetChars = Math.max(0, budget) * CHARS_PER_TOKEN;
-      let rendered = 0;
-      for (const entry of hits) {
-        if (rendered >= maxItems) break;
-        const line = renderItem(entry);
-        const cost = line.length + 1; // +1 for the joining newline
-        const remaining = budgetChars - usedChars;
-        if (usedChars + cost <= budgetChars) {
-          lines.push(line);
-          usedChars += cost;
-          rendered += 1;
-          continue;
-        }
-        // Over budget: fit a truncated first item so the block is never empty; then stop.
-        if (rendered === 0 && remaining > 2) {
-          lines.push(truncateLine(line, remaining - 1));
-          rendered += 1;
-        }
-        // Stop on first overflow rather than skipping ahead: hits are relevance-ranked, so
-        // dropping the tail preserves the most-relevant items.
-        break;
-      }
-
-      if (rendered === 0) return null;
-      return lines.join("\n");
+      return renderMemoryBlock(hits, { maxItems, tokenBudget });
     },
 
     async remember({ scope, text }) {
