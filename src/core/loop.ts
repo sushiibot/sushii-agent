@@ -298,8 +298,11 @@ export async function runLoop(
     const otherCalls = toolCalls.filter((c) => c.toolName !== "timeout_member");
     const resultByCallId = new Map<string, string>();
     for (const group of [timeoutCalls, otherCalls]) {
-      for (let i = 0; i < group.length; i += MAX_PARALLEL_TOOLS) {
-        const results = await Promise.all(group.slice(i, i + MAX_PARALLEL_TOOLS).map(runOne));
+      // Preserve draft order even if policy checks resolve out of order.
+      const width = group.some(c => toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
+        ? 1 : MAX_PARALLEL_TOOLS;
+      for (let i = 0; i < group.length; i += width) {
+        const results = await Promise.all(group.slice(i, i + width).map(runOne));
         for (const { call, value } of results) resultByCallId.set(call.toolCallId, value);
       }
     }
@@ -312,7 +315,7 @@ export async function runLoop(
       output: { type: "text", value: boundedToolOutput(resultByCallId.get(call.toolCallId)!, outputBudget) },
     }));
 
-    // A pausing tool must be called alone — mirrors the old ask_question/automod-approval rule.
+    // A pausing tool (ask_question) must be called alone.
     if (paused.length > 0 && toolCalls.length === 1) {
       return { toolMessage: { role: "tool", content: parts }, pending: paused[0].pending };
     }

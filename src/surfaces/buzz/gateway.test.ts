@@ -23,6 +23,7 @@ function fakeCore(inbounds: { inbound: InboundMessage; session: SurfaceSession }
       return { status: "completed", reply: fakeReply() };
     },
     async resume() { return { status: "error", message: "n/a" }; },
+    appendSystemNote() {},
     cancel() { return { status: "no-active-turn" }; },
   };
 }
@@ -238,6 +239,7 @@ describe("startBuzzSurface subscription", () => {
     const core: AgentCore = {
       async handleInbound(): Promise<AgentTurnResult> { return { status: "error", message: "boom" }; },
       async resume() { return { status: "error", message: "n/a" }; },
+      appendSystemNote() {},
       cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });
@@ -253,6 +255,7 @@ describe("startBuzzSurface subscription", () => {
     const core: AgentCore = {
       async handleInbound(): Promise<AgentTurnResult> { throw new Error("kaboom"); },
       async resume() { return { status: "error", message: "n/a" }; },
+      appendSystemNote() {},
       cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });
@@ -268,6 +271,7 @@ describe("startBuzzSurface subscription", () => {
     const core: AgentCore = {
       async handleInbound(_inbound, session): Promise<AgentTurnResult> { await session.deliver(emptyReply); return { status: "completed", reply: emptyReply }; },
       async resume() { return { status: "error", message: "n/a" }; },
+      appendSystemNote() {},
       cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });

@@ -66,6 +66,25 @@ export const pendingQuestions = sqliteTable("pending_questions", {
   createdAt: integer("created_at").notNull(),
 }, (t) => [index("idx_pending_questions_created_at").on(t.createdAt)]);
 
+export const pendingApprovals = sqliteTable("pending_approvals", {
+  id: text("id").primaryKey(),
+  guildId: text("guild_id").notNull(),
+  threadId: text("thread_id").notNull(),
+  messageId: text("message_id"),
+  requesterId: text("requester_id").notNull(),
+  requesterTainted: integer("requester_tainted").notNull().default(0),
+  batch: text("batch").notNull(),
+  status: text("status").notNull(),
+  results: text("results"),
+  decidedBy: text("decided_by"),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  decidedAt: integer("decided_at"),
+}, (t) => [
+  index("idx_pending_approvals_status_expires").on(t.status, t.expiresAt),
+  index("idx_pending_approvals_guild_status").on(t.guildId, t.status),
+]);
+
 export const mcpOauthClients = sqliteTable("mcp_oauth_clients", {
   clientId: text("client_id").primaryKey(),
   redirectUris: text("redirect_uris").notNull(),

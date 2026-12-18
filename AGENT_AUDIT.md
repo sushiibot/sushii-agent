@@ -21,7 +21,7 @@ ordinary non-mention messages. At 19:28 UTC the same image reconnected with
 servers. A read-only check of the deployed conversation tool returned a readable anchor
 and four readable neighbors from the same channel. No test messages were posted.
 
-## Local changes awaiting rollout
+## Changes in this release
 
 - New conversations read history before the original request. Threads retain the starter
   within a bounded history window. Exact lookups refresh cached messages. Unavailable

@@ -87,3 +87,25 @@ describe("drizzle migrations", () => {
     }
   });
 });
+
+test("0027 preserves pending production approvals and adds the local task queue", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "migrations-pre0027-"));
+  const db = new Database(":memory:");
+  try {
+    cpSync(realMigrationsDir, scratch, { recursive: true });
+    const journal = readJournal(scratch);
+    journal.entries = journal.entries.filter((e) => e.idx <= 26);
+    writeFileSync(join(scratch, "meta", "_journal.json"), JSON.stringify(journal));
+    migrate(drizzle({ client: db, schema }), { migrationsFolder: scratch });
+    db.run(`INSERT INTO pending_approvals (id, guild_id, thread_id, requester_id, batch, status, created_at, expires_at)
+      VALUES ('a', 'g', 't', 'u', '[]', 'pending', 1, 2)`);
+    expect(tables(db)).not.toContain("local_tasks");
+    applySchema(db);
+    applySchema(db);
+    expect(tables(db)).toContain("local_tasks");
+    expect(db.query("SELECT id, status FROM pending_approvals").all()).toEqual([{ id: "a", status: "pending" }]);
+  } finally {
+    db.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

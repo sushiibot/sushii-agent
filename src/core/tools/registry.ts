@@ -14,6 +14,7 @@ import { deleteUserMessagesEntry } from "./discord/deleteUserMessages.ts";
 import { FS_TOOL_ENTRIES } from "./fs/tools.ts";
 import { TEAM_TOOL_ENTRIES } from "./team/tools.ts";
 import { LOCAL_DISPATCH_TOOL_ENTRIES } from "./localDispatch/tools.ts";
+import { SERVER_ACTIONS_TOOL_ENTRIES } from "./serverActions/tools.ts";
 
 export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...MESSAGE_CACHE_TOOL_ENTRIES,
@@ -24,6 +25,7 @@ export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...FS_TOOL_ENTRIES,
   ...TEAM_TOOL_ENTRIES,
   ...LOCAL_DISPATCH_TOOL_ENTRIES,
+  ...SERVER_ACTIONS_TOOL_ENTRIES,
   deleteUserMessagesEntry,
 ];
 
@@ -32,10 +34,9 @@ const AUTO_MOD_ONLY_TOOLS = new Set(["timeout_member", "delete_user_messages", "
 /** Conversational moderation tools, gated on the moderation module now that the entry gate no
  *  longer implies it — a guild that opts out of moderation loses these along with the auto-mod
  *  trigger and prompt lines, not just chat access. */
-const MODERATION_MODULE_TOOLS = new Set(["list_automod_rules", "add_automod_keyword", "delete_automod_keyword", "search_audit_log"]);
+const MODERATION_MODULE_TOOLS = new Set(["list_automod_rules", "search_audit_log"]);
 const AUTOMOD_EXCLUDED = new Set([
   "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
-  "add_automod_keyword", "delete_automod_keyword",
 ]);
 const EXA_TOOLS = new Set(["web_search", "fetch_url_content"]);
 const GRAFANA_TOOLS = new Set(["search_logs", "get_trace"]);
@@ -96,6 +97,8 @@ export class CoreToolRegistry implements ToolRegistry {
       .filter((entry) => a.grafanaBaseUrl || !GRAFANA_TOOLS.has(entry.name))
       .filter((entry) => a.linear || !LINEAR_TOOLS.has(entry.name))
       .filter((entry) => entry.name !== "team_config" || (!autoMod && space.authorized === true))
+      // Auto-mod turns read attacker-controlled message text; config proposals must stay out of reach.
+      .filter((entry) => !autoMod || !(entry.requiresHosts as readonly string[]).includes("serverActions"))
       .filter((entry) => entry.name !== "dispatch_local_task" || (!autoMod && space.isOwner === true && a.localDispatch))
       // Core-profile editing is DM-first: available only in a personal/DM space (owner-only once the
       // registry is configured); per-environment / per-user guild profiles are a deferred follow-up.

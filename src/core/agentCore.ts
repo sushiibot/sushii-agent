@@ -19,7 +19,7 @@ import type {
   TurnEndContext,
   TurnResumption,
 } from "./contracts.ts";
-import { conversationKey } from "./contracts.ts";
+import { conversationKey, type ConversationData } from "./contracts.ts";
 import { isAuthorized, isPersonalSpace, spaceKey } from "../orchestration/authz.ts";
 import { moderationEnabled } from "../guildConfig.ts";
 import { principalAliasUserIds, resolvePrincipal } from "../orchestration/principals.ts";
@@ -87,6 +87,14 @@ interface ActiveTurn {
    *  someone else is consumed. The deriver attributes to THIS, not the initiator, so a fact stated by
    *  a mid-loop interjector lands in their bucket, not the turn starter's. */
   lastUserAuthor: AuthorRef;
+  /** System notes received mid-turn are appended after the last checkpoint. */
+  notes: string[];
+}
+
+function systemNoteMessage(text: string): ConversationData["messages"][number] {
+  // Notes can carry user-controlled text; keep it from closing this block or starting a forged one.
+  const safe = text.replace(/\[/g, "(").replace(/\]/g, ")").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ");
+  return { role: "user", content: `[System: ${safe}]` };
 }
 
 function triggerImages(inbound: InboundMessage): string[] {
@@ -281,6 +289,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     turn.owner = result.owner;
     turn.closing = true;
     checkpoint(result.messages, !!result.resetRequested);
+    if (result.resetRequested) turn.notes = [];
 
     if (result.cancelled) {
       fireHook(deps.hooks, "onCancelled", { conversation });
@@ -320,6 +329,21 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     return { status: "completed", reply: result.reply };
   }
 
+  function persistNotes(conversation: ConversationRef, notes: readonly string[]): void {
+    if (notes.length === 0) return;
+    const data = deps.store.load(conversation);
+    deps.store.save(conversation, {
+      messages: [...data.messages, ...notes.map(systemNoteMessage)],
+      initialThreadContext: data.initialThreadContext ?? null,
+    });
+  }
+
+  /** Flush outstanding notes before a follow-up loads this conversation. */
+  function endTurn(key: string, conversation: ConversationRef, turn: ActiveTurn): void {
+    activeTurns.delete(key);
+    try { persistNotes(conversation, turn.notes.splice(0)); } finally { turn.settled.resolve(); }
+  }
+
   const core: AgentCore = {
     async handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult> {
       const key = conversationKey(inbound.conversation);
@@ -346,6 +370,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         triggerImages: triggerImages(inbound),
         queue: [],
         lastUserAuthor: inbound.author,
+        notes: [],
       };
       activeTurns.set(key, turn);
       try {
@@ -364,8 +389,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
         for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
-        activeTurns.delete(key);
-        turn.settled.resolve();
+        endTurn(key, inbound.conversation, turn);
       }
     },
 
@@ -384,20 +408,20 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
         authoredText: "",
         queue: [],
         lastUserAuthor: resumption.by,
+        notes: [],
       };
       activeTurns.set(key, turn);
       try {
         // A resumed turn is always a human-driven continuation (button click), never the
-        // autonomous auto-mod driver itself — pausing tools (ask_question, keyword approvals)
-        // aren't in AUTO_MOD_ONLY_TOOLS, so this can't strand a paused auto-mod turn.
+        // autonomous auto-mod driver itself — ask_question isn't in AUTO_MOD_ONLY_TOOLS, so this
+        // can't strand a paused auto-mod turn.
         return await runTurn(conversation, turn, session, formatResumptionAsUserTurn(resumption), undefined, false);
       } catch (err) {
         fireHook(deps.hooks, "onTurnError", { conversation });
         return { status: "error", message: err instanceof Error ? err.message : String(err) };
       } finally {
         for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
-        activeTurns.delete(key);
-        turn.settled.resolve();
+        endTurn(key, conversation, turn);
       }
     },
 
@@ -408,6 +432,12 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       if (!sameAuthor(turn.initiator, byAuthor)) return { status: "forbidden", owner: turn.initiator };
       turn.controller.abort();
       return { status: "cancelling" };
+    },
+
+    appendSystemNote(conversation: ConversationRef, text: string): void {
+      const turn = activeTurns.get(conversationKey(conversation));
+      if (turn) turn.notes.push(text);
+      else persistNotes(conversation, [text]);
     },
   };
   return core;

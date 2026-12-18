@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { config } from "./config.ts";
-import { autoModGateOpen, chatEntryGateOpen, getPermittedGuildIds, moderationEnabled, resolvedModules, type GuildConfig } from "./guildConfig.ts";
+import { autoModGateOpen, chatEntryGateOpen, getPermittedGuildIds, moderationEnabled, resolvedModules, serverActionsEnabled, type GuildConfig } from "./guildConfig.ts";
 
 function cfg(mcpBridgeAllowedUserIds?: string[]): GuildConfig {
   return { allowedRoles: [], mcpBridgeAllowedUserIds };
@@ -121,5 +121,37 @@ describe("chatEntryGateOpen", () => {
 
   test("closed when the member has no roles at all (unavailable/partial member)", () => {
     expect(chatEntryGateOpen(gc(), { isMention: true, isReply: false, memberRoleIds: null })).toBe(false);
+  });
+});
+
+describe("serverActionsEnabled", () => {
+  const prevGuildConfig = config.guildConfig;
+  beforeEach(() => {
+    config.guildConfig = {
+      G1: { allowedRoles: [], enabledModules: ["moderation", "server-actions"] },
+      G2: cfg(undefined),
+      G3: { allowedRoles: [], enabledModules: ["mcp"] },
+    };
+  });
+  afterEach(() => {
+    config.guildConfig = prevGuildConfig;
+  });
+
+  test("true for a Discord guild with the server-actions module", () => {
+    expect(serverActionsEnabled("discord", "G1")).toBe(true);
+  });
+
+  test("false for a Discord guild without it, including the default moderation-only config", () => {
+    expect(serverActionsEnabled("discord", "G2")).toBe(false);
+    expect(serverActionsEnabled("discord", "G3")).toBe(false);
+  });
+
+  test("false for an unconfigured guild", () => {
+    expect(serverActionsEnabled("discord", "unknown")).toBe(false);
+  });
+
+  test("false on non-Discord surfaces", () => {
+    expect(serverActionsEnabled("slack", "G1")).toBe(false);
+    expect(serverActionsEnabled("buzz", "G1")).toBe(false);
   });
 });

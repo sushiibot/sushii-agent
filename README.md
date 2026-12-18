@@ -23,6 +23,9 @@ The personal agent lives in [sushiibot/omakase](https://github.com/sushiibot/oma
   - `screening`: checks new members.
   - `ops-triage`: Grafana and Linear tools.
   - `mcp`: sushii MCP tools.
+  - `server-actions` (opt-in): the agent drafts channel, permission, role, AutoMod and server
+    setting changes and posts them as one approval card. Nothing changes until someone with the
+    required permissions approves it.
 - **Wiki sync**: summarizes channel history into a git-backed wiki on a schedule.
 - **MCP server**: exposes tools to external MCP clients over HTTP with Discord OAuth.
 - **Provider-agnostic**: any OpenAI-compatible API (Anthropic, OpenRouter, local).
@@ -33,7 +36,8 @@ The personal agent lives in [sushiibot/omakase](https://github.com/sushiibot/oma
 privileged intent. Turn on **Message Content** once it is approved (see `DISCORD_MESSAGE_CONTENT`).
 Bot permissions: Read Messages, Send Messages, Create/Send in Threads, Read Message History. The
 `moderation` module also needs Moderate Members (timeouts), Manage Messages (deletes), View Audit
-Log and Manage Server (AutoMod rules).
+Log and Manage Server (AutoMod rules). The `server-actions` module needs Manage Channels and
+Manage Roles, plus Manage Server for AutoMod rules and server settings.
 
 ```bash
 bun install
