@@ -42,11 +42,14 @@ export const teamConfigEntry: ToolEntry = {
     // A fail-safe isPrivate (buzz "unknown" channel type) is not a confirmed private space — never
     // trust it for disclosure, only the memory-scoping decision it was designed for.
     const detailed = ctx.isPrivate === true && ctx.privacyUnverified !== true;
-    const stats: SpaceStats = (sid) => ({
-      memoryEntries: ctx.memory.count(sid),
-      // Only aggregate counts may cross a team (memory wall) — never the entries or context text.
-      contextChars: ctx.memory.getServerContext(sid)?.length ?? 0,
-    });
+    const stats: SpaceStats = (id, surface) => {
+      const sid = surface + ":" + id;
+      return {
+        memoryEntries: ctx.memory.count(sid),
+        // Only aggregate counts may cross a team (memory wall) — never the entries or context text.
+        contextChars: ctx.memory.getServerContext(sid)?.length ?? 0,
+      };
+    };
 
     // A DM placeholder space (discord "dm") belongs to no team and only the owner is authorized
     // there, so it's the one place a Discord-only team's details can be read privately. A Slack DM's

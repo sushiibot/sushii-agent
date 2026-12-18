@@ -2,6 +2,7 @@
 // (SpaceMemoryStore, contracts.ts §8), web_search/fetch_url_content hit Exa directly (no
 // discord.js), and ask_question only needs ctx.pending + ctx.owner.
 import type { ToolEntry } from "../../contracts.ts";
+import { DIRECTORY_TITLE } from "../../memory/notebook.ts";
 import { CORE_PROFILE_TITLE } from "../../stores/index.ts";
 import "../pendingSink.ts";
 import { webSearch, fetchUrlContent } from "../../../tools/webSearch.ts";
@@ -12,57 +13,68 @@ export const memoryEntry: ToolEntry = {
   name: "memory",
   definition: {
     name: "memory",
-    description:
-      "Manage persistent agent memory across conversations. Use write for any durable fact worth recalling later. Do NOT write live/mutable facts already tracked elsewhere (roles, automod config, ban/timeout status). Use read with an exact title for one entry, read with a query for keyword search, read with neither to list everything, write to save/update, delete to remove.",
+    description: "Shared reference notebook for this server. inspect shows current injection and previousTurn for the last answer or question in this thread, if available. read with no arguments lists titles, with query searches, with title reads one note. Write or delete only durable server-wide procedures, conventions and pointers. Save changes under the same title. Discord requires moderator confirmation. Never save individual profiles, case evidence, sanctions, member IDs, credentials or current state. DMs only support inspecting reply style.",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["read", "write", "delete"], description: "Operation to perform." },
-        title: { type: "string", description: "Memory title (unique key). Required for write and delete." },
-        query: { type: "string", description: "For read: keyword search over titles and content." },
-        content: { type: "string", description: "Memory content. Required for write." },
+        action: { type: "string", enum: ["inspect", "read", "write", "delete"] },
+        title: { type: "string", description: "Stable topic title, up to 100 characters. Overview is always included. Use Server directory for the channel directory, including corrections or removal." },
+        query: { type: "string" },
+        content: { type: "string", description: "Complete replacement, up to 900 characters for notes or 4000 for Server directory." },
       },
       required: ["action"],
     },
   },
   requiresHosts: [],
   async execute(input, ctx) {
-    const action = input.action as string;
-    const spaceId = ctx.space.spaceId;
-
-    if (input.title === CORE_PROFILE_TITLE) return { content: "Reserved profile title." };
-    if (action === "write") {
-      const title = input.title as string | undefined;
-      const content = input.content as string | undefined;
-      if (!title || !content) return { content: "write requires both title and content" };
-      const result = ctx.memory.upsert(spaceId, title, content);
-      return { content: "error" in result ? result.error : "ok" };
+    const book = ctx.notebook;
+    if (!book || book.scan || ctx.privacyUnverified) return { content: "Notebook unavailable." };
+    const { action } = input;
+    if (action === "inspect") {
+      return { content: JSON.stringify({ scope: book.private ? "private" : "shared", injectedTitles: book.included, directoryIncluded: book.hasContext, previousTurn: book.previous ?? null }) };
     }
-
-    if (action === "delete") {
-      const title = input.title as string | undefined;
-      if (!title) return { content: "delete requires title" };
-      const deleted = ctx.memory.delete(spaceId, title);
-      return { content: deleted ? "ok" : `No memory found with title "${title}"` };
+    if (book.private) return { content: "Only the explicitly saved reply style is available in private. Use update_profile for style changes." };
+    const title = typeof input.title === "string" ? input.title : "";
+    if (title === CORE_PROFILE_TITLE) return { content: "Reserved title." };
+    const key = book.key;
+    const directory = title === DIRECTORY_TITLE;
+    const current = () => directory ? ctx.memory.getServerContext(key) || null : ctx.memory.read(key, title)?.content ?? null;
+    if (action === "read") {
+      if (directory) return { content: JSON.stringify(current() ?? "No directory") };
+      if (title) return { content: JSON.stringify(ctx.memory.read(key, title) ?? "No such note") };
+      if (typeof input.query === "string" && input.query.trim()) {
+        return { content: JSON.stringify(ctx.memory.search(key, input.query).filter(n => n.title !== CORE_PROFILE_TITLE)) };
+      }
+      return { content: JSON.stringify(ctx.memory.listTitles(key).filter(t => t !== CORE_PROFILE_TITLE)) };
     }
-
-    // read
-    const title = input.title as string | undefined;
-    const query = input.query as string | undefined;
-    if (title) {
-      const row = ctx.memory.read(spaceId, title);
-      if (!row) return { content: `No memory found with title "${title}"` };
-      return { content: `**${row.title}** (updated t:${Math.floor(row.updatedAt / 1000)}:R)\n${row.content}` };
+    const denied = { content: "No change made. Shared notes require a confirmed edit from an authorized Discord moderator. Do not retry." };
+    if (!book.editable || !ctx.owner || ctx.space.surface !== "discord" || !book.confirm ||
+        ctx.abortSignal?.aborted || (action !== "write" && action !== "delete")) return denied;
+    if (!title.trim() || title.length > 256 || /[\r\n]/.test(title) || ((title.length > 100 || title !== title.trim()) && current() === null)) return { content: "Provide a short single-line title." };
+    const after = action === "delete" ? null : String(input.content ?? "").trim();
+    const max = directory ? MAX_SERVER_CONTEXT_CHARS : 900;
+    if (after !== null && (!after || after.length > max)) return { content: `Provide 1 to ${max} characters.` };
+    // Channel and role references are useful pointers. A member identifier or case is not.
+    const check = (title + " " + after).replace(/https:\/\/discord\.com\/channels\/\d+\/\d+(?:\/\d+)?\b|\bmsg:\d+\/\d+\b|<#\d+>|<@&\d+>|\b(?:c|r):\d+\b/g, "")
+      .replace(/\b(?:if|when|whenever|after|once|from) (?:a |the |an )?(?:user|member|someone|anyone|account) (?:who )?(?:is|was|has been) (?:banned|muted|warned|timed out|kicked)\b/gi, "");
+    if (after && /<@!?\d+>|\bu:\d+|\b\d{17,20}\b|\bcase\s*#?\d+|\b(?:was|is|has been) (?:banned|muted|warned|timed out|kicked)\b|\b(?:password|api[_ -]?key|token)\s*[:=]/i.test(check)) {
+      return { content: "Leave member identifiers, case records, live sanctions and secrets out of shared notes. Use the authoritative tools." };
     }
-    if (query) {
-      const rows = ctx.memory.search(spaceId, query).filter((row) => row.title !== CORE_PROFILE_TITLE);
-      if (rows.length === 0) return { content: `No memories matched "${query}"` };
-      return { content: rows.map((m) => `**${m.title}** (updated t:${Math.floor(m.updatedAt / 1000)}:R)\n${m.content}`).join("\n\n---\n\n") };
+    const before = current();
+    if (after === before) return { content: after === null ? "No such note." : "Already saved." };
+    if (!await book.confirm(ctx.owner.userId, { title, before, after, signal: ctx.abortSignal }) ||
+        ctx.abortSignal?.aborted) return denied;
+    if (current() !== before) {
+      return { content: "Another moderator changed the note. Nothing was overwritten. Read it again before proposing a new edit." };
     }
-    const titles = ctx.memory.listTitles(spaceId).filter((t) => t !== CORE_PROFILE_TITLE);
-    if (titles.length === 0) return { content: "(no memories)" };
-    const rows = titles.map((t) => ctx.memory.read(spaceId, t)).filter((r) => r !== null);
-    return { content: rows.map((m) => `**${m.title}** (updated t:${Math.floor(m.updatedAt / 1000)}:R)\n${m.content}`).join("\n\n---\n\n") };
+    if (directory) {
+      // An empty file suppresses automatic regeneration after a confirmed deletion.
+      ctx.memory.setServerContext(key, after ?? "");
+      return { content: after === null ? "Server directory cleared." : "Server directory updated." };
+    }
+    if (after === null) return { content: ctx.memory.delete(key, title) ? "Deleted from the server notebook." : "No such note." };
+    const result = ctx.memory.upsert(key, title, after);
+    return { content: "error" in result ? result.error : "Saved to the server notebook." };
   },
 };
 
@@ -89,7 +101,11 @@ export const updateServerContextEntry: ToolEntry = {
     if (content.length > MAX_SERVER_CONTEXT_CHARS) {
       return { content: `Server context too long (${content.length} chars, max ${MAX_SERVER_CONTEXT_CHARS}). Condense the content and try again.` };
     }
-    ctx.memory.setServerContext(ctx.space.spaceId, content);
+    const book = ctx.notebook;
+    if (!book?.scan || book.private || ctx.memory.getServerContext(book.key) !== null) {
+      return { content: "Only the initial server scan may create the directory." };
+    }
+    ctx.memory.setServerContext(book.key, content);
     return { content: "ok" };
   },
 };
@@ -202,19 +218,25 @@ export const updateProfileEntry: ToolEntry = {
   definition: {
     name: "update_profile",
     description:
-      "Update the always-present core profile about the user — a small, curated block (durable preferences, ongoing goals, standing context, relationships) injected into EVERY conversation with them. Pass the FULL updated profile text: you are REPLACING it, not appending, so include everything that should remain. Keep it concise and current — prune stale items. Do NOT put transient details, one-off task specifics, or already-authoritative data here.",
+      "Owner DMs only. Save only the exact request ‘remember style: concise’, ‘remember style: detailed’, or ‘forget style’. Never infer a profile.",
     parameters: {
       type: "object",
-      properties: { content: { type: "string", description: "The complete updated profile text (replaces the current profile)." } },
-      required: ["content"],
+      properties: {},
     },
   },
   requiresHosts: [],
   async execute(input, ctx) {
-    const content = (input.content as string | undefined)?.trim();
-    if (!content) return { content: "update_profile requires content." };
-    const result = ctx.memory.upsert(ctx.space.spaceId, CORE_PROFILE_TITLE, content);
-    return { content: "error" in result ? result.error : "Core profile updated." };
+    const book = ctx.notebook;
+    if (!ctx.owner || !book?.private || !book.editable || ctx.privacyUnverified) return { content: "Only available in verified owner DMs." };
+    const request = book.authored.trim().toLowerCase();
+    if (request === "forget style") {
+      ctx.memory.delete(book.key, CORE_PROFILE_TITLE);
+      return { content: "Private reply style cleared." };
+    }
+    const style = /^remember style: (concise|detailed)$/.exec(request)?.[1];
+    if (!style) return { content: "Please specify exactly ‘remember style: concise’, ‘remember style: detailed’, or ‘forget style’." };
+    const result = ctx.memory.upsert(book.key, CORE_PROFILE_TITLE, style);
+    return { content: "error" in result ? result.error : "Private reply style saved." };
   },
 };
 

@@ -45,8 +45,8 @@ const CAPABILITY_LINES: { tools: string[]; line: string }[] = [
   { tools: ["search_files", "read_file", "list_files"], line: "Your team's shared knowledge base (wiki) (search_files, read_file, list_files): check it first for documented background, and cite the link it gives." },
   { tools: ["search_messages", "get_conversation_context", "fetch_channel_messages", "get_recent_activity"], line: "This server's message history and members (search_messages, get_conversation_context, fetch_channel_messages, get_user_profile and related): look things up instead of guessing." },
   { tools: ["inspect_image"], line: "Look at images and attachments (inspect_image)." },
-  { tools: ["memory"], line: "Notes that persist for this space (memory): save durable facts and preferences worth keeping; skip one-off details." },
-  { tools: ["update_profile"], line: "The user's profile (update_profile): refine it when you learn a lasting fact about them." },
+  { tools: ["memory"], line: "Use memory to inspect shared reference notes. Only propose enduring server procedures or pointers after an explicit request or a clear group decision. Never store case records or member profiles." },
+  { tools: ["update_profile"], line: "Use update_profile only for an explicit owner DM request to set or forget reply style." },
   { tools: ["ask_question"], line: "Ask the user to pick between options (ask_question) when a choice is genuinely theirs." },
   { tools: ["team_config"], line: "Your team's configuration across its Discord/Slack/buzz spaces (team_config) — check it before answering questions about setup, personas, modules, or who can do what." },
 ];

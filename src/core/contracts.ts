@@ -7,9 +7,7 @@
 // stores (§8) · AgentCore (§9).
 
 import type { ModelMessage } from "ai";
-import type { MemoryScope } from "./memory/banks.ts";
 
-export type { MemoryScope } from "./memory/banks.ts";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // §1 Identity
@@ -95,7 +93,7 @@ export interface AutoModTrigger {
 }
 
 export interface InboundMessage {
-  /** Author-only text for memory, excluding quoted context. Empty suppresses extraction. */
+  /** Author-only text for notebook search, excluding quoted context. */
   authoredText?: string;
   /** Internal first-run scan, never a user request. */
   serverScan?: boolean;
@@ -289,14 +287,11 @@ export interface TurnEndContext {
   toolUseCount: number;
   userTurnCount: number;
   history: readonly ModelMessage[];
-  /** Author of the last user message this turn (the initiator, or a mid-loop interjector if one spoke
-   *  last) — the individual-bucket owner the deriver writes derived facts to. */
+  /** Last participant whose message was consumed during this turn. */
   authorId: string;
   /** Whether this turn ran in a private (DM) space; selects the DM bank over the per-space bank. */
   isPrivate: boolean;
-  /** When the last author resolves to a linked principal: the unified DM write identity + its alias
-   *  identity userIds, so the deriver's durable write lands in `sushii-dm-principal-<principalId>`
-   *  (mirroring the retrieval scope). Absent for unlinked authors. */
+  /** Linked identity metadata for observers. */
   principalId?: string;
   aliasUserIds?: string[];
 }
@@ -341,6 +336,7 @@ export interface ResetSink {
 }
 
 export interface ToolContext {
+  notebook?: import("./memory/notebook.ts").Notebook;
   abortSignal?: AbortSignal;
   space: { surface: SurfaceId; spaceId: string };
   /** The conversation this turn runs in — lets a tool route a later, out-of-turn reply back to it. */
@@ -459,11 +455,7 @@ export interface SpaceMemoryStore {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §8b Context management — compaction (transient) + proactive memory (durable)
-// Two orthogonal layers, both optional on AgentCoreDeps. Compaction keeps ONE
-// conversation's transcript under the token budget; MemoryProvider injects durable
-// cross-session facts every turn. Pinned contracts — parallel units implement these.
-// ─────────────────────────────────────────────────────────────────────────────
+// §8b Transcript compaction. Summaries never write to the shared notebook.
 
 export interface CompactionOutcome {
   /** The history to run the turn against — rewritten (older turns folded into a summary) when
@@ -472,8 +464,7 @@ export interface CompactionOutcome {
    *  API rejects the history (orphaned tool_call_id). Fold only on clean turn boundaries. */
   messages: ModelMessage[];
   compacted: boolean;
-  /** Durable-fact candidates surfaced by the fold, for the caller to forward to
-   *  MemoryProvider.remember (the "compaction is the deriver" hook). Empty when nothing folded. */
+  /** Reserved for compactor output, never auto-promoted to memory. */
   factCandidates: string[];
 }
 
@@ -481,17 +472,6 @@ export interface Compactor {
   /** Called at turn load with the persisted history, BEFORE the new user turn is appended. If the
    *  history is over budget, fold; else return it unchanged with `compacted:false`. */
   maybeCompact(input: { messages: ModelMessage[]; contextLimit: number }): Promise<CompactionOutcome>;
-}
-
-export interface MemoryProvider {
-  /** Per-turn retrieval keyed to the incoming user text. Best-effort and NON-BLOCKING: the caller
-   *  races this against `deadlineMs` and injects nothing if it doesn't resolve in time, so memory
-   *  can never add latency to a reply. Return a rendered, token-bounded block to inject, or null
-   *  when nothing is relevant / not ready. The impl owns any embedding cache / recency fast-path. */
-  retrieve(input: { scope: MemoryScope; query: string; deadlineMs: number; tokenBudget?: number }): Promise<string | null>;
-  /** Persist one curated, NON-AUTHORITATIVE durable fact (decisions/preferences/standing context —
-   *  not dated authoritative data that lives in source tools). Writes to the individual bucket. */
-  remember(input: { scope: MemoryScope; text: string; importance?: number }): Promise<void>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -546,8 +526,6 @@ export interface AgentCoreDeps {
   limits?: LoopLimits;
   /** Transient transcript compaction (summarize-fold). When absent, no compaction runs. */
   compactor?: Compactor;
-  /** Durable cross-session memory, proactively injected each turn. When absent, none injected. */
-  memoryProvider?: MemoryProvider;
   /** What the turn's initiator can have the agent do beyond its tools (team, ops), as system prompt
    *  text. Gated per initiator + space, so it matches the tools that check the same thing. */
   capabilitySections?: (turn: {

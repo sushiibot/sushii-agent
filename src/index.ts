@@ -16,13 +16,11 @@ import { createAgentCore } from "./core/agentCore.ts";
 import { createHookBus } from "./core/hooks.ts";
 import { createToolRegistry } from "./core/tools/registry.ts";
 import { SqliteConversationStore } from "./core/stores/conversationStore.ts";
-import { DiscordSpaceMemoryStore } from "./core/stores/memoryStore.ts";
-import { createLocalMemoryProvider } from "./core/memory/localMemoryProvider.ts";
-import { createMnemosyneMemoryProvider } from "./core/memory/mnemosyne/mnemosyneMemoryProvider.ts";
-import { createMnemosyneCallTool } from "./core/memory/mnemosyne/mnemosyneClient.ts";
+import { dirname, join } from "node:path";
+import { MarkdownMemoryStore, migrateLegacyNotes } from "./core/stores/markdown.ts";
+import { sharedKey } from "./core/memory/notebook.ts";
 import { createSummarizeFoldCompactor } from "./core/compaction/index.ts";
 import { createModelSummarizer } from "./agent/summarizer.ts";
-import { createMemoryDeriver } from "./agent/memoryDeriver.ts";
 import type { LanguageModelProvider } from "./core/contracts.ts";
 import { BEHAVIOR_INSTRUCTIONS } from "./modules/moderation/prompt.ts";
 import { buildCapabilitySections } from "./orchestration/capabilityPrompt.ts";
@@ -56,35 +54,13 @@ async function main() {
 
   const db = getDb();
   const store = new SqliteConversationStore(db);
-  const memory = new DiscordSpaceMemoryStore(db);
+  const memory = new MarkdownMemoryStore(join(dirname(config.databasePath), "memory"));
+  migrateLegacyNotes(db, memory);
+  logger.info("Markdown notebooks ready");
   const hookBus = createHookBus();
-  // deps.model is passed straight to the AI SDK's generateText (the core casts it back); it must BE
-  // the provider model AND carry contextLimit for the loop's context-ratio budget + the footer.
   const model = Object.assign(openaiProvider(config.openaiModel), { contextLimit: config.openaiContextLimit }) as unknown as LanguageModelProvider;
-  // One tool registry (stateless), shared by every surface's core.
   const tools = createToolRegistry();
-  // Context-management layers, shared by every surface's core. Compaction summarize-folds long
-  // histories under budget; the memory provider proactively injects durable per-space facts each turn.
-  // Both are multi-tenant by spaceId. The local provider backs onto the existing store (semantic
-  // mnemosyne backend swaps in later behind the same interface).
   const compactor = createSummarizeFoldCompactor({ summarize: createModelSummarizer() });
-  // Semantic mnemosyne backend when MNEMOSYNE_MCP_URL is set; else the local FTS store. Both
-  // satisfy the same MemoryProvider contract, so this is the only wiring difference. Per-call
-  // retrieve is best-effort (deadline/error → null), so a slow or down server never blocks a turn.
-  const mnemosyneCallTool = config.mnemosyneMcpUrl
-    ? createMnemosyneCallTool({ url: config.mnemosyneMcpUrl, token: secrets.MNEMOSYNE_MCP_TOKEN })
-    : null;
-  const memoryProvider = mnemosyneCallTool
-    ? createMnemosyneMemoryProvider({ callTool: mnemosyneCallTool })
-    : createLocalMemoryProvider(memory);
-  // Warm the mnemosyne SSE connection off the reply path. The connect gets the whole Discord gateway
-  // handshake below as headroom, so the first turn's retrieve reuses a live connection within its
-  // 1.5s deadline instead of racing the (default 5s) connect. No-op/optional: never blocks startup.
-  mnemosyneCallTool?.warm();
-  // Write-side of first-class memory: derive + persist durable facts from each finished turn, so
-  // saving no longer depends on the agent choosing to call the memory tool. Async, off the reply path.
-  const memoryDeriver = createMemoryDeriver(memoryProvider);
-  hookBus.on("onTurnEnd", memoryDeriver);
   const core = createAgentCore({
     model,
     store,
@@ -93,7 +69,6 @@ async function main() {
     hooks: hookBus,
     behavior: BEHAVIOR_INSTRUCTIONS,
     compactor,
-    memoryProvider,
     capabilitySections: buildCapabilitySections,
   });
 
@@ -131,9 +106,8 @@ async function main() {
     // One hook bus + progress registry shared by every relay's surface (all share buzzCore). Wiring
     // the bus is what gives buzz live tool-progress + never-silent failures, parity with Discord.
     const buzzBus = createHookBus();
-    buzzBus.on("onTurnEnd", memoryDeriver);
     const buzzProgress = registerBuzzProgressHooks(buzzBus);
-    const buzzCore = createAgentCore({ model, store, memory, tools, hooks: buzzBus, behavior: BUZZ_BEHAVIOR_INSTRUCTIONS, compactor, memoryProvider, capabilitySections: buildCapabilitySections });
+    const buzzCore = createAgentCore({ model, store, memory, tools, hooks: buzzBus, behavior: BUZZ_BEHAVIOR_INSTRUCTIONS, compactor, capabilitySections: buildCapabilitySections });
     // Empty list → one connection on the default relay (dev localhost), keyed "default".
     const relays = config.buzz.relayUrls.length ? config.buzz.relayUrls : [undefined];
     const wikiSources = getWikiSources();
@@ -154,7 +128,7 @@ async function main() {
           core: buzzCore,
           client: buzzClient,
           cursor: { get: () => getBuzzCursor(db, key), set: (c) => setBuzzCursor(db, key, c) },
-          serverContext: { get: () => memory.getServerContext(spaceId), set: (content) => memory.setServerContext(spaceId, content) },
+          serverContext: { get: () => memory.getServerContext(sharedKey("buzz", spaceId)), set: (content) => memory.setServerContext(sharedKey("buzz", spaceId), content) },
           spaceId,
           displayName: config.buzz.displayName,
           relayLabel: key,
@@ -185,9 +159,8 @@ async function main() {
       // live tool-progress and never-silent failures match Discord/buzz. The workspace team id scopes
       // memory + server context (analogous to a Discord guild); DMs wall off via isPrivate.
       const slackBus = createHookBus();
-      slackBus.on("onTurnEnd", memoryDeriver);
       const slackProgress = registerSlackProgressHooks(slackBus);
-      const slackCore = createAgentCore({ model, store, memory, tools, hooks: slackBus, behavior: SLACK_BEHAVIOR_INSTRUCTIONS, compactor, memoryProvider, capabilitySections: buildCapabilitySections });
+      const slackCore = createAgentCore({ model, store, memory, tools, hooks: slackBus, behavior: SLACK_BEHAVIOR_INSTRUCTIONS, compactor, capabilitySections: buildCapabilitySections });
       const auth = await slackApp.client.auth.test();
       const selfId = auth.user_id as string;
       const selfName = (auth.user as string) ?? "sushii";

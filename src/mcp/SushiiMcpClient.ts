@@ -108,7 +108,7 @@ export class SushiiMcpClient {
     if (pending) await pending.then((c) => c.close()).catch(() => {});
   }
 
-  // Retry once on transport failure: unlike the every-turn mnemosyne seam, mod-history lookups are
+  // Retry once on transport failure: mod-history lookups are
   // rare, so the reused connection can be idle-reaped between them — the caller (a Discord tool) would
   // otherwise see a spurious error on the first lookup after any quiet period. Bounded at one retry so
   // a genuinely-down server still fails fast.

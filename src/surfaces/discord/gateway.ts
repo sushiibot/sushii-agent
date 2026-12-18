@@ -14,7 +14,9 @@ import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import type { AgentCore, AuthorRef, ChannelRef, ConversationRef, HookBus, InboundMessage, ToolHosts } from "../../core/contracts.ts";
 import { conversationKey } from "../../core/contracts.ts";
 import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
-import { DiscordSpaceMemoryStore } from "../../core/stores/memoryStore.ts";
+import type { SpaceMemoryStore } from "../../core/contracts.ts";
+import { sharedKey } from "../../core/memory/notebook.ts";
+import { confirmServerMemory } from "./memoryConfirmation.ts";
 import { config, buildEmojiMap } from "../../config.ts";
 import { autoModGateOpen, chatEntryGateOpen, serverActionsEnabled } from "../../guildConfig.ts";
 import { getLogger } from "../../logger.ts";
@@ -173,7 +175,10 @@ function buildHosts(client: Client<true>, guildId: string, turn?: { thread: Thre
   const wiki = wikiFor("discord", guildId);
   const fs = wiki?.reads ? createWikiFsHost(wiki.wikiId) : undefined;
   return {
-    discord: new DiscordHost(client, guildId, guildConfig, autoModScope),
+    discord: Object.assign(new DiscordHost(client, guildId, guildConfig, autoModScope), {
+      confirmServerMemory: turn ? (authorId: string, change: Parameters<typeof confirmServerMemory>[2]) =>
+        confirmServerMemory(turn.thread, authorId, change) : undefined,
+    }),
     messageCache: new DiscordMessageCacheHost(getDb(), guildId, client),
     mcp,
     fs,
@@ -191,7 +196,7 @@ export interface DiscordSurfaceDeps {
   client: Client<true>;
   core: AgentCore;
   store: SqliteConversationStore;
-  memory: DiscordSpaceMemoryStore;
+  memory: SpaceMemoryStore;
   hookBus: HookBus;
   /** Builds the port bag for a source of the wiki a `/wiki-sync` invocation targets. Combined
    *  (Discord + Slack) so a Discord-triggered sweep of a shared wiki can build the Slack source too. */
@@ -403,7 +408,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         }
 
         // Learning the server must not delay or send an extra reply to the first person who asks.
-        if (config.discordMessageContent && memory.getServerContext(guildId) === null && !scannedGuilds.has(guildId)) {
+        if (config.discordMessageContent && !scannedGuilds.has(guildId)) {
           scannedGuilds.add(guildId);
           void runBackgroundScan(guildId, thread, author, channel, emojiMap);
         }
@@ -687,6 +692,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
     emojiMap: Record<string, string>,
   ): Promise<void> {
     try {
+      if (memory.getServerContext(sharedKey("discord", guildId)) !== null) return;
       const scanConv: ConversationRef = { surface: SURFACE, spaceId: guildId, conversationId: `__scan__${thread.id}` };
       const scanTracker = new ToolProgressTracker(thread);
       const scanSession = new DiscordSurfaceSession({

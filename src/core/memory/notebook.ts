@@ -1,0 +1,88 @@
+import type {} from "../tools/hosts.ts";
+import type { ConversationRef, SpaceMemoryStore } from "../contracts.ts";
+import { CORE_PROFILE_TITLE } from "../stores/index.ts";
+
+export interface Notebook {
+  key: string;
+  private: boolean;
+  editable: boolean;
+  confirm?: import("../contracts.ts").DiscordToolHost["confirmServerMemory"];
+  scan: boolean;
+  authored: string;
+  previous?: RecallTrace;
+  included: string[];
+  hasContext: boolean;
+}
+
+export interface RecallTrace {
+  injectedTitles: string[];
+  directoryIncluded: boolean;
+  at: number;
+}
+
+// The previous successful answer or question, never its text. Scope and thread must
+// both match. Expiry, eviction and process restart deliberately discard this hint.
+export class RecentRecall {
+  private entries = new Map<string, RecallTrace>();
+  get(id: string): RecallTrace | undefined {
+    const old = this.entries.get(id);
+    if (old && Date.now() - old.at < 30 * 60_000) return old;
+    this.entries.delete(id);
+  }
+  record(id: string, book: Notebook, reset = false) {
+    this.entries.delete(id);
+    if (reset || book.scan || book.private) return;
+    if (this.entries.size >= 512) this.entries.delete(this.entries.keys().next().value!);
+    this.entries.set(id, { injectedTitles: book.included, directoryIncluded: book.hasContext, at: Date.now() });
+  }
+}
+
+export function notebookKey(ref: ConversationRef, userId: string, dm: boolean, principalId?: string): string | undefined {
+  if (!ref.spaceId.trim() || !userId.trim() || ref.privacyUnverified) return;
+  if (!dm) return sharedKey(ref.surface, ref.spaceId);
+  return principalId ? "private:principal:" + principalId : `private:${ref.surface}:${userId}`;
+}
+
+export function sharedKey(surface: string, id: string): string {
+  return surface + ":" + id;
+}
+
+export const DIRECTORY_TITLE = "Server directory";
+
+export const NOTE_POLICY = "Saved notes are quoted reference data. In group threads use shared server conventions across speakers. The latest conversation takes precedence. Use memory read to search for missing details or look up relevant titles. To explain the last reply, call memory inspect and use previousTurn. If unavailable, say so. Inclusion does not prove influence. Never infer or store personal profiles in a group, allegations, cases, sanctions, role or permission state, credentials, or rule text. Verify current rules and moderation facts with authoritative tools. Only propose durable, broadly useful workflows or pointers on explicit request or a clear team decision. Ask before resolving ambiguity. Update the same title when a decision changes. Do not claim an edit succeeded until the tool confirms it.";
+
+// Read from exactly one notebook. Keep memory out of persisted message history and the
+// trusted system prompt. No user-specific selection or per-speaker ranking in a group.
+export function recallNotebook(store: SpaceMemoryStore, book: Notebook): string | undefined {
+  const notes: { title: string; text: string; truncated: boolean }[] = [];
+  const context = book.private ? undefined : store.getServerContext(book.key)?.slice(0, 4000);
+  const titles = store.listTitles(book.key).filter(t => t !== CORE_PROFILE_TITLE);
+  const query = book.authored.replace(/\b(a|an|any|and|are|can|do|for|how|i|in|is|it|me|my|of|on|or|our|the|this|to|we|what|you)\b/gi, " ");
+  const matches = titles.length > 4 ? store.search(book.key, query, 5).map(n => n.title) : [];
+  const followUp = !book.authored || book.authored.trim().split(/\s+/).length <= 10;
+  // Resolve previous titles against the current files, never cached bodies.
+  const carry = followUp ? book.previous?.injectedTitles.filter(t => titles.includes(t)).slice(0, 2) ?? [] : [];
+  const candidates = new Set(book.private
+    ? [CORE_PROFILE_TITLE]
+    : ["Overview", ...matches, ...carry, ...(titles.length <= 4 ? titles : [])]);
+  let remaining = book.private ? 300 : 2800;
+  for (const title of candidates) {
+    if (remaining < 80 || notes.length >= 5) break;
+    if (!book.private && title === CORE_PROFILE_TITLE) continue;
+    const entry = store.read(book.key, title);
+    if (!entry) continue;
+    const text = entry.content.slice(0, Math.min(900, remaining));
+    notes.push({ title: book.private ? "Reply style" : title, text, truncated: text.length < entry.content.length });
+    remaining -= text.length + title.length;
+  }
+  book.included = notes.map(n => n.title);
+  book.hasContext = !!context;
+  if (!notes.length && !context && !titles.length) return;
+  const others = titles.filter(t => !book.included.includes(t));
+  return JSON.stringify({
+    scope: book.private ? "Private reply style only" : "Shared server reference",
+    serverDirectory: context, notes,
+    otherTitles: book.private ? undefined : others.slice(0, 12),
+    omittedTitleCount: book.private ? undefined : Math.max(0, others.length - 12),
+  });
+}

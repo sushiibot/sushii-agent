@@ -10,7 +10,7 @@ export const MODULE_EXTRA_SENTINEL = "MODULE_EXTRA_SENTINEL";
 
 /** Cases with a byte-for-byte golden (see systemPrompt.golden.json). No `ownerSection`. */
 export const PROMPT_CASES: Record<string, SystemPromptInputs> = {
-  // Standard mention/reply turn: identity + channel + triggering user + server context + memory
+  // Standard mention/reply turn: identity + channel + triggering user
   // + emoji + thread context, mirroring bot.ts's buildLoopOptions.
   mention_full: {
     behavior: BEHAVIOR_SENTINEL,
@@ -18,34 +18,22 @@ export const PROMPT_CASES: Record<string, SystemPromptInputs> = {
     selfName: "sushii",
     channel: { id: "C1", name: "help", type: "thread (public)", isPrivate: false, parentChannelName: "general", categoryName: "Support", topic: "be nice" },
     author: { surface: "discord", userId: "U1", username: "alice", displayName: "Alice", isModerator: true, roles: [{ id: "R1", name: "Mod" }, { id: "R2", name: "Helper" }] },
-    serverContext: "Rules in c:123.",
-    memoryIndex: ["note a", "note b"],
-    memoryCount: 2,
-    memoryLimit: 100,
     emojiMap: { JennieLmao2: "<:JennieLmao2:1>", Kek: "<:Kek:2>" },
     threadChannelId: "C1",
   },
-  // First-run guild: serverContext === null (neutral not-yet-available section), empty memory, no emoji/thread.
+  // First-run guild without emoji or thread context.
   mention_null_ctx: {
     behavior: BEHAVIOR_SENTINEL,
     selfId: "BOT",
     selfName: "sushii",
     channel: { id: "C2", name: "general", type: "text", isPrivate: false },
     author: { surface: "discord", userId: "U2", username: "bob", displayName: null, isModerator: false, roles: [] },
-    serverContext: null,
-    memoryIndex: [],
-    memoryCount: 0,
-    memoryLimit: 100,
   },
   // Autonomous auto-mod driver: no triggeringUser/channel, module block appended last.
   automod: {
     behavior: BEHAVIOR_SENTINEL,
     selfId: "BOT",
     selfName: "sushii",
-    serverContext: "ctx",
-    memoryIndex: ["m"],
-    memoryCount: 1,
-    memoryLimit: 100,
     emojiMap: { Kek: "<:Kek:2>" },
     threadChannelId: "T1",
     moduleExtras: [MODULE_EXTRA_SENTINEL],

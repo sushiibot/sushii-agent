@@ -1,0 +1,158 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ToolContext } from "../contracts.ts";
+import { MarkdownMemoryStore } from "../stores/markdown.ts";
+import { CORE_PROFILE_TITLE } from "../stores/index.ts";
+import { memoryEntry, updateServerContextEntry } from "../tools/portable/tools.ts";
+import { notebookKey, recallNotebook, RecentRecall, type Notebook } from "./notebook.ts";
+
+const ref = { surface: "discord" as const, spaceId: "42", conversationId: "thread" };
+let store: MarkdownMemoryStore;
+let book: Notebook;
+let ctx: ToolContext;
+beforeEach(() => {
+  store = new MarkdownMemoryStore(mkdtempSync(join(tmpdir(), "notebook-")));
+  book = { key: "discord:42", private: false, editable: true, scan: false, authored: "How do we escalate?", included: [], hasContext: false };
+  ctx = { memory: store, notebook: book, space: ref, owner: { surface: "discord", userId: "a", username: "a" } } as unknown as ToolContext;
+});
+afterEach(() => rmSync(store.root, { recursive: true, force: true }));
+
+test("shared across speakers, isolated across guilds, surfaces and DMs", () => {
+  expect(notebookKey(ref, "a", false)).toBe(notebookKey(ref, "b", false));
+  for (const key of [notebookKey(ref, "a", true), notebookKey({ ...ref, spaceId: "43" }, "a", false),
+    notebookKey({ ...ref, surface: "slack" }, "a", false)]) expect(key).not.toBe(book.key);
+  expect(notebookKey({ ...ref, privacyUnverified: true }, "a", true)).toBeUndefined();
+  store.upsert(book.key, CORE_PROFILE_TITLE, "private preference");
+  store.upsert(book.key, "Overview", "team practice");
+  store.upsert("discord:43", "Overview", "wrong guild");
+  const result = recallNotebook(store, book);
+  expect(result).toContain("team practice");
+  expect(result).not.toContain("wrong guild");
+  expect(result).not.toContain("private preference");
+});
+
+test("overview and keyword matches stay bounded, with inspectable titles", async () => {
+  for (let i = 0; i < 8; i++) store.upsert(book.key, "Other " + i, "x".repeat(800));
+  store.upsert(book.key, "Overview", "overview");
+  store.upsert(book.key, "Escalate", "use review channel");
+  store.setServerContext(book.key, "directory");
+  const block = recallNotebook(store, book)!;
+  expect(block).toContain("use review channel");
+  expect(block.length).toBeLessThan(1500);
+  const result = await memoryEntry.execute({ action: "inspect" }, ctx);
+  expect(JSON.parse(result.content)).toMatchObject({ injectedTitles: ["Overview", "Escalate"], directoryIncluded: true });
+});
+
+const proposal = { action: "write", title: "Appeals", content: "Use the appeal form." };
+test("approval binds the exact change and edits compare the original after approval", async () => {
+  book.confirm = async (id, change) => {
+    expect(id).toBe("a");
+    expect(change).toMatchObject({ title: proposal.title, before: null, after: proposal.content });
+    return true;
+  };
+  await memoryEntry.execute(proposal, ctx);
+  expect(store.read(book.key, "Appeals")?.content).toBe(proposal.content);
+  book.confirm = async () => {
+    store.upsert(book.key, "Appeals", "updated by second mod");
+    return true;
+  };
+  await memoryEntry.execute({ ...proposal, action: "delete" }, ctx);
+  expect(store.read(book.key, "Appeals")?.content).toBe("updated by second mod");
+  book.confirm = async () => true;
+  await memoryEntry.execute({ ...proposal, action: "delete" }, ctx);
+  expect(recallNotebook(store, book)).toBeUndefined();
+});
+
+test("unapproved, mixed-author, incident-specific or revoked proposals never save", async () => {
+  await memoryEntry.execute(proposal, ctx);
+  book.confirm = async () => false;
+  await memoryEntry.execute(proposal, ctx);
+  book.confirm = async () => true;
+  for (const content of ["Case #1234", "User was banned", "<@12345> is bad", "password: secret"]) {
+    await memoryEntry.execute({ ...proposal, content }, ctx);
+  }
+  book.editable = false;
+  await memoryEntry.execute(proposal, ctx);
+  book.editable = true;
+  ctx.owner = null;
+  await memoryEntry.execute(proposal, ctx);
+  expect(store.count(book.key)).toBe(0);
+});
+
+test("normal turns cannot rewrite the directory and scans cannot replace one", async () => {
+  await updateServerContextEntry.execute({ content: "no" }, ctx);
+  expect(store.getServerContext(book.key)).toBeNull();
+  book.scan = true;
+  await updateServerContextEntry.execute({ content: "first" }, ctx);
+  await updateServerContextEntry.execute({ content: "second" }, ctx);
+  expect(store.getServerContext(book.key)).toBe("first");
+});
+
+test("confirmed procedures may reference channels and roles, including conditional moderation steps", async () => {
+  book.confirm = async () => true;
+  const content = "When a user is banned, post in c:123456789012345678 or <#123456789012345678> and ping <@&123456789012345678>.";
+  await memoryEntry.execute({ ...proposal, content }, ctx);
+  expect(store.read(book.key, proposal.title)?.content).toBe(content);
+});
+
+test("confirmed directory corrections and deletion use the same review as notes", async () => {
+  store.setServerContext(book.key, "outdated");
+  book.confirm = async () => true;
+  await memoryEntry.execute({ ...proposal, title: "Server directory" }, ctx);
+  expect(store.getServerContext(book.key)).toBe(proposal.content);
+  await memoryEntry.execute({ action: "delete", title: "Server directory" }, ctx);
+  expect(store.getServerContext(book.key)).toBe("");
+  expect(recallNotebook(store, book)).toBeUndefined();
+});
+
+test("existing titles retain whitespace and can be forgotten even over the new-note limit", async () => {
+  const title = " " + "x".repeat(150) + " ";
+  store.upsert(book.key, title, "old note");
+  book.confirm = async () => true;
+  await memoryEntry.execute({ title, action: "delete" }, ctx);
+  expect(store.read(book.key, title)).toBeNull();
+});
+
+test("a long directory can be corrected without losing channels", async () => {
+  const lines = Array.from({ length: 60 }, (_, i) => "Room " + i + " c:123456789012345678").join("\n");
+  const content = lines.replace("Room 0", "Announcements");
+  store.setServerContext(book.key, lines);
+  book.confirm = async () => true;
+  await memoryEntry.execute({ action: "write", title: "Server directory", content }, ctx);
+  expect(store.getServerContext(book.key)).toBe(content);
+});
+
+test("procedures with links can include conditional enforcement guidance", async () => {
+  book.confirm = async () => true;
+  for (const content of ["If someone was warned before, review msg:123456789012345678/123456789012345678",
+    "After a member is muted, log it in https://discord.com/channels/123456789012345678/123456789012345678",
+    "Appeals from anyone who was banned go to admins"]) {
+    await memoryEntry.execute({ ...proposal, content }, ctx);
+    expect(store.read(book.key, proposal.title)?.content).toBe(content);
+  }
+});
+
+test("a follow-up can inspect the actual previous injection and cannot bring deleted content back", async () => {
+  const recent = new RecentRecall();
+  for (let i = 0; i < 22; i++) store.upsert(book.key, "Unrelated " + i, "other");
+  store.upsert(book.key, "Appeal process", "Use the form.");
+  book.authored = "appeals";
+  const first = recallNotebook(store, book)!;
+  expect(first).toContain("Use the form.");
+  expect(JSON.parse(first).omittedTitleCount).toBe(10);
+  recent.record("thread", book);
+  expect(recent.get("other")).toBeUndefined();
+  book.previous = recent.get("thread");
+  book.authored = "";
+  expect(recallNotebook(store, book)).toContain("Use the form.");
+  store.delete(book.key, "Appeal process");
+  book.authored = "What notes did you use?";
+  expect(recallNotebook(store, book)).not.toContain("Use the form.");
+  const inspected = JSON.parse((await memoryEntry.execute({ action: "inspect" }, ctx)).content);
+  expect(inspected.previousTurn.injectedTitles).toEqual(["Appeal process"]);
+  expect(inspected.injectedTitles).toEqual([]);
+  recent.record("thread", book, true);
+  expect(recent.get("thread")).toBeUndefined();
+});

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { assembleSystemPrompt } from "../core/systemPrompt.ts";
+import { NOTE_POLICY } from "../core/memory/notebook.ts";
 import { config } from "../config.ts";
 import type { TeamConfig } from "./teams.ts";
 import { buildCapabilitySections, renderCapabilityMap } from "./capabilityPrompt.ts";
@@ -9,7 +11,10 @@ describe("capability sections follow the resolved tools", () => {
   test("the map lists only capabilities whose tools resolved", () => {
     const map = renderCapabilityMap(new Set(["web_search", "memory"]))!;
     expect(map).toContain("Search the web");
-    expect(map).toContain("persist for this space");
+    const prompt = assembleSystemPrompt({ behavior: "Test", author: { surface: "discord", userId: "m", username: "mod" }, ownerSection: map, notebookPolicy: NOTE_POLICY });
+    expect(prompt).toContain("Never store case records or member profiles");
+    expect(prompt).not.toContain("save durable facts and preferences");
+    expect(renderCapabilityMap(new Set(["update_profile"]))).toContain("explicit owner DM");
     expect(map).not.toContain("knowledge base");
     expect(map).not.toContain("message history");
     expect(renderCapabilityMap(new Set())).toBeUndefined();

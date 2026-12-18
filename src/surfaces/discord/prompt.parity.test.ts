@@ -13,16 +13,13 @@ describe("assembleSystemPrompt golden parity", () => {
     });
   }
 
-  // Ops-triage (owner-only) block must sit immediately after the triggering-user section and
-  // before Server Context — the position the old prompt emitted it from. Tested structurally
-  // because the old builder gated it on live config a byte golden can't reproduce.
-  test("owner section is positioned after triggeringUser, before serverContext", () => {
+  test("owner section follows triggeringUser and no memory enters the trusted prompt", () => {
     const parts = assembleSystemPrompt(OWNER_CASE).split("\n\n---\n\n");
     const userIdx = parts.findIndex((p) => p.startsWith("Request from:"));
     const ownerIdx = parts.indexOf(OWNER_CASE.ownerSection!);
     const serverIdx = parts.findIndex((p) => p.startsWith("## Server Context"));
     expect(userIdx).toBeGreaterThanOrEqual(0);
     expect(ownerIdx).toBe(userIdx + 1);
-    expect(serverIdx).toBe(ownerIdx + 1);
+    expect(serverIdx).toBe(-1);
   });
 });

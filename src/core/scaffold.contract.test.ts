@@ -9,13 +9,11 @@ import type {
   HookName,
   InboundMessage,
   MemoryEntry,
-  MemoryProvider,
-  MemoryScope,
   SpaceMemoryStore,
   SurfaceSession,
   ToolRegistry,
 } from "./contracts.ts";
-import { memoryBanks } from "./memory/banks.ts";
+let lastUserInputs = "";
 import { config } from "../config.ts";
 import type { PrincipalConfig } from "../orchestration/principals.ts";
 
@@ -30,8 +28,7 @@ mock.module("ai", () => {
   return {
     ...actual,
     generateText: async (params: { messages?: { role: string; content: unknown }[] }) => {
-      // Capture ALL system messages joined — the proactive memory block is now a SEPARATE system
-      // message after the cached system prompt (not inside it), so we must look past the first.
+      lastUserInputs = JSON.stringify(params.messages?.filter(m => m.role === "user"));
       const sysMsgs = (params.messages ?? []).filter((m) => m.role === "system");
       lastSystemPrompt = sysMsgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
       if (modelScript) return modelScript(++modelCallCount);
@@ -153,22 +150,17 @@ describe("scaffold contract — compaction + memory hook sites", () => {
     expect(lastSystemPrompt).not.toContain("MEMORY-BLOCK");
   });
 
-  test("a wired MemoryProvider's retrieved block lands in the assembled system prompt, scoped to the initiator", async () => {
+  test("a shared notebook is quoted outside the system prompt, never written into the transcript", async () => {
     const store = new FakeStore();
-    let seenScope: unknown;
-    const memoryProvider: MemoryProvider = {
-      retrieve: async ({ scope }) => {
-        seenScope = scope;
-        return "## Memory\nTEST-MEMORY-BLOCK";
-      },
-      remember: async () => {},
-    };
-    const core = createAgentCore({ ...baseDeps(store), memoryProvider });
-    const res = await core.handleInbound(inbound("what do you know?"), fakeSession());
-    expect(res.status).toBe("completed");
-    expect(lastSystemPrompt).toContain("TEST-MEMORY-BLOCK");
-    // guild1 is not a personal/DM space → public scope keyed to the triggering user u1.
-    expect(seenScope).toEqual({ spaceId: "guild1", userId: "u1", isPrivate: false });
+    const deps = baseDeps(store);
+    deps.memory.getServerContext = (key?: string) => key === "discord:guild1" ? "TEST-MEMORY-BLOCK" : null;
+    const core = createAgentCore(deps);
+    await core.handleInbound(inbound("what do you know?"), fakeSession());
+    expect(lastSystemPrompt).not.toContain("TEST-MEMORY-BLOCK");
+    expect(lastUserInputs).toContain("TEST-MEMORY-BLOCK");
+    expect(JSON.stringify(store.data)).not.toContain("TEST-MEMORY-BLOCK");
+    await core.handleInbound({ ...inbound("hi"), author: author("u2") }, fakeSession());
+    expect(lastUserInputs).toContain("TEST-MEMORY-BLOCK");
   });
 
   test("capability sections from the provider land in the system prompt, keyed to the initiator", async () => {
@@ -187,68 +179,13 @@ describe("scaffold contract — compaction + memory hook sites", () => {
     expect(seen).toMatchObject({ spaceId: "guild1", userId: "u1", isPrivate: false });
   });
 
-  test("an explicit isPrivate on the ConversationRef flips the memory scope to private, overriding the spaceId heuristic", async () => {
-    const store = new FakeStore();
-    let seenScope: MemoryScope | undefined;
-    const memoryProvider: MemoryProvider = {
-      retrieve: async ({ scope }) => {
-        seenScope = scope;
-        return null;
-      },
-      remember: async () => {},
-    };
-    const core = createAgentCore({ ...baseDeps(store), memoryProvider });
-    const privateInbound: InboundMessage = { conversation: { ...ref, isPrivate: true }, author: author("u1"), text: "hi" };
-    await core.handleInbound(privateInbound, fakeSession());
-    // guild1 is not a personal space, but the surface declared privacy → DM bucket for user u1.
-    expect(seenScope).toEqual({ spaceId: "guild1", userId: "u1", isPrivate: true });
-    expect(memoryBanks(seenScope!).write).toBe("sushii-dm-u1");
-  });
-
-  test("a private turn from a linked principal → unified write bank + read-aliased identity banks", async () => {
-    const DRK: Record<string, PrincipalConfig> = {
-      drk: {
-        owner: true,
-        identities: { slack: "U0OWNERTEST0", discord: "100000000000000000", buzz: "4fe70a" },
-      },
-    };
-    const prev = config.principals;
-    config.principals = DRK; // reassign (never mutate) so the principals cache rebuilds
-    try {
-      const store = new FakeStore();
-      const hooks = new FakeHooks();
-      let writePrincipalId: string | undefined;
-      hooks.on("onTurnEnd", (ctx) => {
-        writePrincipalId = ctx.principalId;
-      });
-      let seenScope: MemoryScope | undefined;
-      const memoryProvider: MemoryProvider = {
-        retrieve: async ({ scope }) => {
-          seenScope = scope;
-          return null;
-        },
-        remember: async () => {},
-      };
-      const core = createAgentCore({ ...baseDeps(store), hooks, memoryProvider });
-      const slackDm: InboundMessage = {
-        conversation: { surface: "slack", spaceId: "T1", conversationId: "c1", isPrivate: true },
-        author: { surface: "slack", userId: "U0OWNERTEST0", username: "drk" },
-        text: "hi",
-      };
-      await core.handleInbound(slackDm, fakeSession());
-      expect(seenScope?.principalId).toBe("drk");
-      // The write path (deriver via onTurnEnd) resolves the same principal → durable writes consolidate.
-      expect(writePrincipalId).toBe("drk");
-      const banks = memoryBanks(seenScope!);
-      expect(banks.write).toBe("sushii-dm-principal-drk");
-      expect(banks.read).toEqual([
-        "sushii-dm-principal-drk",
-        "sushii-dm-U0OWNERTEST0",
-        "sushii-dm-100000000000000000",
-        "sushii-dm-4fe70a",
-      ]);
-    } finally {
-      config.principals = prev;
+  test("a private or unverified conversation cannot pull server context", async () => {
+    const deps = baseDeps(new FakeStore());
+    deps.memory.getServerContext = () => "SERVER-DATA";
+    for (const privacyUnverified of [false, true]) {
+      const res = await createAgentCore(deps).handleInbound({ ...inbound("hi"), conversation: { ...ref, isPrivate: true, privacyUnverified } }, fakeSession());
+      expect(res.status).toBe("completed");
+      expect(lastUserInputs + lastSystemPrompt).not.toContain("SERVER-DATA");
     }
   });
 
@@ -305,29 +242,10 @@ describe("scaffold contract — compaction + memory hook sites", () => {
     expect(seenAuthor).toBe("u2");
   });
 
-  test("a MemoryProvider slower than the deadline injects nothing but the turn still completes", async () => {
-    const store = new FakeStore();
-    const memoryProvider: MemoryProvider = {
-      retrieve: () => new Promise((resolve) => setTimeout(() => resolve("TEST-MEMORY-BLOCK"), 5_000)),
-      remember: async () => {},
-    };
-    const core = createAgentCore({ ...baseDeps(store), memoryProvider });
-    const res = await core.handleInbound(inbound("slow memory"), fakeSession());
-    expect(res.status).toBe("completed");
-    expect(lastSystemPrompt).not.toContain("TEST-MEMORY-BLOCK");
-  });
-
-  test("a throwing MemoryProvider never breaks the turn", async () => {
-    const store = new FakeStore();
-    const memoryProvider: MemoryProvider = {
-      retrieve: async () => {
-        throw new Error("provider down");
-      },
-      remember: async () => {},
-    };
-    const core = createAgentCore({ ...baseDeps(store), memoryProvider });
-    const res = await core.handleInbound(inbound("boom"), fakeSession());
-    expect(res.status).toBe("completed");
+  test("a broken notebook never breaks the turn", async () => {
+    const deps = baseDeps(new FakeStore());
+    deps.memory.getServerContext = () => { throw new Error("read error"); };
+    expect((await createAgentCore(deps).handleInbound(inbound("hi"), fakeSession())).status).toBe("completed");
   });
 
   test("a Compactor that folds rewrites the run history and persists it", async () => {

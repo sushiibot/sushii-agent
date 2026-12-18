@@ -1,6 +1,6 @@
 # Privacy Policy — sushii-agent
 
-Last updated: December 10, 2026
+Last updated: December 18, 2026
 
 This policy covers the sushii-agent Discord application ("the bot", "we", "us"). It is
 separate from, and does not apply to, other sushii bots or services.
@@ -14,8 +14,9 @@ replying to it, or using it in a channel where it's been enabled), we may collec
 - The text content of messages sent to or read by the bot as part of that interaction
 - Server (guild) and channel IDs relevant to the interaction
 
-We do not collect message content from channels or messages the bot is not actively
-responding to.
+When Message Content is enabled, the bot can also cache ordinary messages it receives in
+configured servers, including messages that do not mention the bot. Enabled features can
+use these messages for context, search, screening, moderation or wiki updates.
 
 ## How we use it
 
@@ -26,9 +27,9 @@ responding to.
   for how this is enforced upstream.
 - **To maintain conversation context.** Recent messages in a thread are stored so the bot
   can hold a coherent conversation across multiple turns.
-- **To remember guild-specific context.** With admin approval, the bot may store a small
-  set of notes about a server (e.g. rules, common questions) to answer more accurately in
-  the future.
+- **To remember guild-specific context.** The bot can build a channel directory. Authorized
+  moderators can confirm notes about server practices for use in other threads in the
+  same server. The bot does not automatically create member profiles from these conversations.
 
 We do not use message content to train machine learning or AI models, and we do not sell,
 share, or disclose it to third parties except as described above (our LLM provider) or as
@@ -73,10 +74,12 @@ before the 30-day limit. Cache, conversation, and screening reads also enforce e
 If the service is stopped, cleanup runs before it resumes serving requests. A conversation
 that expires starts with fresh stored context on the next interaction.
 
-We keep curated wiki knowledge and memory separately from raw message history. The local
-memory store allows up to 100 entries per space; an external memory backend may also be
-configured. Removing a source message or expiring a transcript does not automatically
-remove derived wiki knowledge or memory. Deletion requests can include these stores.
+Server notebooks use Markdown files and allow up to 100 named notes per server. Search
+indexes are temporary. Removing a source message or expiring a transcript does not
+automatically erase a saved note or a wiki page. Deleting a note removes it from active
+recall. Previous conversations, backups and inactive migration archives are separate.
+Legacy memory databases and their restricted export are retained for recovery and are
+excluded from active recall. Deletion requests can include these stores.
 
 ## Requesting deletion
 
@@ -87,10 +90,9 @@ the server(s) you'd like data removed from. We'll confirm once it's done.
 
 ## Security
 
-We use commercially reasonable measures to protect stored data from unauthorized access,
-including restricted infrastructure access and secure hosting. Data storage is not
-currently encrypted at rest; we're working on this and will update this policy when it
-changes.
+The production bot database, Markdown notebooks and inactive memory archive are on
+encrypted storage. We restrict access to the server. This protection covers files at
+rest on our server. It does not extend to copies held by external providers.
 
 ## Children's privacy
 

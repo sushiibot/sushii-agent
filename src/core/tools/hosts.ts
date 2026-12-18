@@ -299,6 +299,7 @@ declare module "../contracts.ts" {
   }
 
   interface DiscordToolHost {
+    confirmServerMemory?(authorId: string, change: { title: string; before: string | null; after: string | null; signal?: AbortSignal }): Promise<boolean>;
     /** True only for an explicit owner click on this exact task preview. */
     confirmLocalTask?(request: LocalTaskApproval): Promise<boolean>;
 

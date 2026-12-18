@@ -9,8 +9,6 @@ import type {
   ConversationRef,
   ConversationStore,
   InboundMessage,
-  MemoryProvider,
-  MemoryScope,
   PendingInteraction,
   SpaceMemoryStore,
   SurfaceSession,
@@ -25,7 +23,8 @@ import { moderationEnabled } from "../guildConfig.ts";
 import { principalAliasUserIds, resolvePrincipal } from "../orchestration/principals.ts";
 import { buildUserNote, formatResumptionAsUserTurn } from "./prompt.ts";
 import { assembleSystemPrompt } from "./systemPrompt.ts";
-import { MEMORY_LIMIT, CORE_PROFILE_TITLE } from "./stores/index.ts";
+import { notebookKey, NOTE_POLICY, recallNotebook, RecentRecall, type Notebook } from "./memory/notebook.ts";
+import { getLogger } from "../logger.ts";
 import { fireHook, runLoop } from "./loop.ts";
 
 /** The per-turn tool context every tool execution starts from (the loop adds owner, turnId and sinks). */
@@ -52,23 +51,6 @@ function sameAuthor(a: AuthorRef, b: AuthorRef): boolean {
   return a.surface === b.surface && a.userId === b.userId;
 }
 
-/** Hard cap on how long per-turn memory retrieval may delay a reply. Memory is best-effort: if the
- *  provider (embedding + store round-trip) doesn't resolve in time, we inject nothing rather than
- *  block. The provider also gets this as `deadlineMs` so it can self-bound; the race is the backstop. */
-const MEMORY_RETRIEVE_DEADLINE_MS = 1500;
-
-async function raceMemoryRetrieve(provider: MemoryProvider, scope: MemoryScope, query: string): Promise<string | null> {
-  const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), MEMORY_RETRIEVE_DEADLINE_MS));
-  try {
-    return await Promise.race([
-      provider.retrieve({ scope, query, deadlineMs: MEMORY_RETRIEVE_DEADLINE_MS }),
-      timeout,
-    ]);
-  } catch {
-    return null; // a failing provider must never break a turn
-  }
-}
-
 /** Per-conversation runtime bookkeeping — never persisted. `initiator` gates `cancel()`; `owner`
  *  is the tool-facing identity, permanently nulled by mid-loop tainting (C-§3). Keeping the two
  *  separate means a tainted turn is still stoppable by whoever actually started it. */
@@ -83,9 +65,7 @@ interface ActiveTurn {
   closing?: boolean;
   settled: ReturnType<typeof Promise.withResolvers<void>>;
   queue: InboundMessage[];
-  /** Author of the most-recently-injected user message — the initiator until a mid-loop message from
-   *  someone else is consumed. The deriver attributes to THIS, not the initiator, so a fact stated by
-   *  a mid-loop interjector lands in their bucket, not the turn starter's. */
+  /** Last participant whose message was actually consumed. */
   lastUserAuthor: AuthorRef;
   /** System notes received mid-turn are appended after the last checkpoint. */
   notes: string[];
@@ -111,6 +91,7 @@ function modelInput(inbound: InboundMessage): string {
 }
 
 export function createAgentCore(deps: AgentCoreDeps): AgentCore {
+  const recentRecall = new RecentRecall();
   const activeTurns = new Map<string, ActiveTurn>();
   const toModel = (model: AgentCoreDeps["model"]) => model as unknown as Parameters<typeof generateText>[0]["model"];
   const limits = deps.limits ?? { maxIterations: 30, contextRatio: 0.85 };
@@ -120,8 +101,6 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       if (turn.queue.length === 0) return [];
       const batch = turn.queue;
       turn.queue = [];
-      // The last message in the drained batch becomes the newest user-role message in history — the
-      // one the deriver reads at turn end — so its author is who derived facts get attributed to.
       const latest = batch[batch.length - 1]!;
       turn.lastUserAuthor = latest.author;
       turn.authoredText = latest.authoredText ?? latest.text;
@@ -155,8 +134,6 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       if (outcome.compacted) {
         messages = outcome.messages;
         deps.store.save(conversation, { messages, initialThreadContext: data.initialThreadContext ?? null });
-        // outcome.factCandidates → deps.memoryProvider.remember is the compaction-as-deriver hook,
-        // wired in the compaction↔memory follow-up unit.
       }
     }
 
@@ -173,31 +150,10 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     // requesting user, matching the old dispatch.ts path that passed no triggeringUser.
     const pc = session.promptContext?.() ?? {};
 
-    // Memory scoping: the private (DM) self is walled off from the public (in-space) self. Retrieval
-    // reads the initiator's bucket set for this space; the deriver writes the individual bucket.
     const isPrivate = conversation.isPrivate ?? isPersonalSpace(spaceKey(conversation.surface, conversation.spaceId));
     // Resolve the initiator's cross-platform principal once — reused for owner-DM tool gating and, in
     // a private DM, for the unified/read-aliased memory identity.
     const initiatorPrincipal = resolvePrincipal(conversation.surface, turn.initiator.userId);
-    const memoryScope: MemoryScope = {
-      spaceId: conversation.spaceId,
-      userId: turn.initiator.userId,
-      isPrivate,
-      ...(initiatorPrincipal
-        ? {
-            principalId: initiatorPrincipal.principalId,
-            aliasUserIds: principalAliasUserIds(initiatorPrincipal.principalId, conversation.surface, turn.initiator.userId),
-          }
-        : {}),
-    };
-
-    // Proactive memory: retrieve a durable-fact block keyed to this turn's user text, injected into
-    // the system prompt. Best-effort + time-bounded (raceMemoryRetrieve), no-op unless wired.
-    const memoryBlock = !autoMod && !turn.serverScan && deps.memoryProvider
-      ? (await raceMemoryRetrieve(deps.memoryProvider, memoryScope, turn.authoredText || firstUserText)) ?? undefined
-      : undefined;
-
-
     // Author-aware gating: the autonomous auto-mod driver has no requesting user, so it's neither the
     // owner nor authorized regardless of who tripped the keyword. isOwner still gates update_profile;
     // authorized (owner or a trusted team member) gates team_config. Ops tools require owner.
@@ -205,6 +161,22 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     const authorized = autoMod
       ? false
       : isAuthorized(conversation.surface, turn.initiator.userId, spaceKey(conversation.surface, conversation.spaceId));
+
+    const key = !autoMod && notebookKey(conversation, turn.initiator.userId, isPrivate, initiatorPrincipal?.principalId);
+    const recallId = JSON.stringify([key, conversationKey(conversation)]);
+    const notebook: Notebook | undefined = key ? {
+      key, private: isPrivate, scan: !!turn.serverScan, authored: turn.authoredText,
+      editable: isPrivate ? isOwner : (authorized || !!turn.initiator.isModerator),
+      previous: recentRecall.get(recallId), included: [], hasContext: false, confirm: session.hosts.discord?.confirmServerMemory,
+    } : undefined;
+    let memoryBlock: string | undefined;
+    if (notebook && !turn.serverScan && (!notebook.private || notebook.editable)) {
+      try {
+        memoryBlock = recallNotebook(deps.memory, notebook);
+      } catch {
+        getLogger("notebook").warn("Could not read notes, continuing without recall");
+      }
+    }
 
     const toolEntries = deps.tools.resolve(session, {
       surface: conversation.surface,
@@ -215,8 +187,10 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       authorized,
       moderationOn: moderationEnabled(conversation.surface, conversation.spaceId),
     }).filter(({ name }) => {
-      if (turn.serverScan) return ["get_guild_info", "list_guild_roles", "get_channel_info", "get_recent_activity", "fetch_channel_messages", "update_server_context"].includes(name);
-      return name !== "update_server_context" || authorized || !!turn.initiator.isModerator;
+      if (turn.serverScan) return ["get_guild_info", "list_guild_roles", "get_channel_info", "update_server_context"].includes(name);
+      if (name === "memory") return !!notebook && (!isPrivate || isOwner);
+      if (name === "update_profile") return !!notebook && isPrivate && isOwner;
+      return name !== "update_server_context";
     });
 
     // Built from the resolved tool list, so the prompt only describes what this turn can actually use.
@@ -233,11 +207,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       author: autoMod ? undefined : turn.initiator,
       showModeratorRoles: moderationEnabled(conversation.surface, conversation.spaceId),
       ownerSection: [pc.ownerSection, capabilities].filter((s): s is string => !!s).join("\n\n") || undefined,
-      serverContext: deps.memory.getServerContext(conversation.spaceId),
-      coreProfile: isOwner && isPrivate ? deps.memory.read(conversation.spaceId, CORE_PROFILE_TITLE)?.content : undefined,
-      memoryIndex: toolEntries.some((e) => e.name === "memory") ? deps.memory.listTitles(conversation.spaceId).filter((t) => t !== CORE_PROFILE_TITLE) : undefined,
-      memoryCount: deps.memory.count(conversation.spaceId),
-      memoryLimit: MEMORY_LIMIT,
+      notebookPolicy: notebook && !turn.serverScan ? NOTE_POLICY : undefined,
       emojiMap: pc.emojiMap,
       threadChannelId: pc.threadChannelId,
       plainTimestamps: pc.plainTimestamps,
@@ -248,6 +218,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     if (!turn.serverScan) fireHook(deps.hooks, "onTurnStart", { conversation, author: turn.initiator });
 
+    toolContextBase.notebook = notebook;
     const checkpoint = (history: typeof messages, reset: boolean) => {
       deps.store.save(conversation, reset
         // Empty string freezes an empty prefix so the next turn cannot refetch pre-reset history.
@@ -298,15 +269,15 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     if (result.pending) {
       if (session.presentInteraction) await session.presentInteraction(result.pending);
+      if (notebook) recentRecall.record(recallId, notebook, result.resetRequested);
       fireHook(deps.hooks, "onPaused", { conversation, pending: result.pending });
       return { status: "paused", pending: result.pending };
     }
 
     if (turn.serverScan) return { status: "completed", reply: result.reply };
     await session.deliver(result.reply);
+    if (notebook) recentRecall.record(recallId, notebook, result.resetRequested);
 
-    // The deriver attributes to the LAST author (a mid-loop interjector if one spoke last), so the
-    // durable-write principal is resolved for that author — not necessarily the initiator above.
     const lastAuthorPrincipal = resolvePrincipal(conversation.surface, turn.lastUserAuthor.userId);
     const turnEndCtx: TurnEndContext = {
       conversation,

@@ -15,9 +15,6 @@ export interface Config {
   openaiBaseUrl: string;
   openaiModel: string;
   compactionModel: string;
-  /** Auto-derive durable memory from each finished turn (write-side of proactive memory). Default on;
-   *  set MEMORY_DERIVER=0 to disable if the per-turn extraction cost isn't worth it. */
-  memoryDeriverEnabled: boolean;
   openaiContextLimit: number;
   databasePath: string;
   feedbackPath: string;
@@ -34,9 +31,6 @@ export interface Config {
    *  to the global default. See orchestration/teams.ts. */
   teams: Record<string, TeamConfig>;
   sushiiMcpUrl: string | undefined;
-  /** mnemosyne MCP server (streamable-http). Unset → the semantic memory backend is disabled and
-   *  the local FTS provider is used instead. */
-  mnemosyneMcpUrl: string | undefined;
   /** Seeds the synthesized owner principal when principals.json is absent (see resolveOwnerPrincipals),
    *  and drives owner-DM routing in the Discord gateway. Does not itself gate any tool. */
   ownerDiscordId: string | undefined;
@@ -234,7 +228,6 @@ export const config: Config = {
   // Model for the compaction summarize-fold. Runs over long histories, so a cheap model is ideal;
   // empty falls back to openaiModel.
   compactionModel: optional("COMPACTION_MODEL", ""),
-  memoryDeriverEnabled: !["0", "false", "no"].includes(optional("MEMORY_DERIVER", "1").toLowerCase()),
   openaiContextLimit: positiveInt("OPENAI_CONTEXT_LIMIT", 200000),
   databasePath: optional("DATABASE_PATH", "./data/sushii-agent.db"),
   feedbackPath: optional("FEEDBACK_PATH", "./data/feedback"),
@@ -242,7 +235,6 @@ export const config: Config = {
   principals: loadPrincipals(),
   teams: loadedTeams,
   sushiiMcpUrl: process.env["SUSHII_MCP_URL"],
-  mnemosyneMcpUrl: process.env["MNEMOSYNE_MCP_URL"],
   ownerDiscordId: process.env["OWNER_DISCORD_ID"],
   linearTeamId: process.env["LINEAR_TEAM_ID"],
   grafanaBaseUrl: process.env["GRAFANA_BASE_URL"],

@@ -4,7 +4,7 @@ import type { AuthorRef, ChannelRef } from "./contracts.ts";
  * The core owns section order for prompt-cache stability. Thread messages travel
  * separately as quoted user-role data. Surfaces and modules supply the following fields.
  *  - `channel` / `author` come from the InboundMessage (surface-resolved).
- *  - `serverContext` / `memoryIndex` / `memoryCount` are neutral, read from the SpaceMemoryStore.
+ *  - Notebook contents are never included here. They travel separately as quoted data.
  *  - `ownerSection` (ops-triage, owner-only) and `moduleExtras` (auto-mod block) are opaque
  *    module-authored strings the surface computes; the core only positions them.
  */
@@ -24,13 +24,7 @@ export interface SystemPromptInputs {
   /** Whether to render the Moderator/Roles lines in the triggering-user section. Undefined (callers
    *  that don't compute it) keeps them, matching the pre-existing Discord-only prompt text. */
   showModeratorRoles?: boolean;
-  serverContext?: string | null;
-  /** Tier-A core memory: a small, stable, always-present profile about the user/space. Stable → lives
-   *  in the cached system prompt (unlike per-turn recall). Opt-in; absent → prompt unchanged (parity). */
-  coreProfile?: string;
-  memoryIndex?: string[];
-  memoryCount?: number;
-  memoryLimit?: number;
+  notebookPolicy?: string;
   emojiMap?: Record<string, string>;
   /** Thread channel id for the "fetch older messages" note, ports `currentChannelId`. */
   threadChannelId?: string;
@@ -62,6 +56,8 @@ export function assembleSystemPrompt(inputs: SystemPromptInputs): string {
     systemParts.push(`Your identity: ${idLine} When you see u:${inputs.selfId} in messages, that is yourself. Never confuse your own messages with those of other users.`);
   }
 
+  if (inputs.notebookPolicy) systemParts.push(inputs.notebookPolicy);
+
   // Current channel context
   if (inputs.channel) {
     const ch = inputs.channel;
@@ -89,35 +85,6 @@ export function assembleSystemPrompt(inputs: SystemPromptInputs): string {
 
     // Owner-only ops-triage block; the surface supplies it only for the owner, right after the caller block.
     if (inputs.ownerSection) systemParts.push(inputs.ownerSection);
-  }
-
-  // Server context (always injected, full content)
-  if (inputs.serverContext) {
-    systemParts.push(`## Server Context\n${inputs.serverContext}`);
-  } else if (inputs.serverContext === null) {
-    systemParts.push(
-      `## Server Context\nNot yet available for this space. Answer normally; your awareness of this space's structure is limited until it has been learned.`,
-    );
-  }
-
-  // Core profile (Tier-A memory: small, stable, always present). Kept here in the cached prefix
-  // because it changes rarely — updated via the update_profile tool, not per turn.
-  if (inputs.coreProfile) {
-    systemParts.push(`## About the user\n${inputs.coreProfile}\n\nKeep this current: when you learn a durable, non-authoritative fact about the user (a preference, an ongoing goal, standing context), call update_profile to refine it. Do not store transient or already-authoritative data here.`);
-  }
-
-  // Memory index (titles only — agent fetches full content via memory when relevant)
-  if (inputs.memoryIndex !== undefined) {
-    const limit = inputs.memoryLimit ?? 25;
-    const count = inputs.memoryCount ?? inputs.memoryIndex.length;
-    const header = `## Agent Memory (${count}/${limit} entries)`;
-    const body =
-      inputs.memoryIndex.length > 0
-        ? inputs.memoryIndex.map((t, i) => `${i + 1}. "${t}"`).join("\n")
-        : "(empty)";
-    systemParts.push(
-      `${header}\nCheck this index at the start of each conversation. If any entries look relevant to the current query, use memory with action=read and the exact title to fetch their content before proceeding. See the memory tool description for what to write and what to leave to live lookups.\n\n${body}`,
-    );
   }
 
   if (inputs.emojiMap && Object.keys(inputs.emojiMap).length > 0) {

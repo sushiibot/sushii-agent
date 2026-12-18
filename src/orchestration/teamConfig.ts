@@ -21,7 +21,7 @@ export interface TeamConfigView {
 
 /** Per-space aggregate counts only, never memory content — the tool builds this from
  *  ctx.memory.count/getServerContext so a count can't leak what a space actually stored. */
-export type SpaceStats = (spaceId: string) => { memoryEntries: number; contextChars: number };
+export type SpaceStats = (spaceId: string, surface: string) => { memoryEntries: number; contextChars: number };
 
 function list(values: string[] | undefined): string {
   return values && values.length > 0 ? values.join(", ") : "(none)";
@@ -75,7 +75,7 @@ function surfaceSettings(surface: string, spaceId: string, detailed: boolean): [
 }
 
 function spaceView(space: TeamSpace, stats: SpaceStats, detailed: boolean): SpaceConfigView {
-  const { memoryEntries, contextChars } = stats(space.spaceId);
+  const { memoryEntries, contextChars } = stats(space.spaceId, space.surface);
   const wiki = wikiFor(space.surface, space.spaceId);
   return {
     surface: space.surface,

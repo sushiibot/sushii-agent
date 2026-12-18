@@ -4,20 +4,6 @@ import { updateProfileEntry } from "./tools/portable/tools.ts";
 import { CORE_PROFILE_TITLE } from "./stores/index.ts";
 import type { MemoryEntry, SpaceMemoryStore, ToolContext } from "./contracts.ts";
 
-describe("core profile — system prompt injection", () => {
-  test("coreProfile renders an 'About the user' section when present", () => {
-    const out = assembleSystemPrompt({ behavior: "b", coreProfile: "Prefers dark mode. Uses Bun." });
-    expect(out).toContain("## About the user");
-    expect(out).toContain("Prefers dark mode. Uses Bun.");
-    expect(out).toContain("update_profile");
-  });
-
-  test("no coreProfile → no About-the-user section (parity preserved)", () => {
-    const out = assembleSystemPrompt({ behavior: "b" });
-    expect(out).not.toContain("## About the user");
-  });
-});
-
 describe("core profile — update_profile tool", () => {
   function fakeStore(): SpaceMemoryStore & { last?: { spaceId: string; title: string; content: string } } {
     const store = {
@@ -37,19 +23,24 @@ describe("core profile — update_profile tool", () => {
     return store;
   }
 
-  test("writes to the reserved core-profile title", async () => {
+  test("only an explicit DM style request may save an allowlisted preference", async () => {
     const store = fakeStore();
-    const ctx = { space: { surface: "discord" as const, spaceId: "dm" }, memory: store } as unknown as ToolContext;
-    const res = await updateProfileEntry.execute({ content: "  Likes TypeScript.  " }, ctx);
-    expect(res.content).toBe("Core profile updated.");
-    expect(store.last).toEqual({ spaceId: "dm", title: CORE_PROFILE_TITLE, content: "Likes TypeScript." });
+    const ctx = { owner: { userId: "u" }, memory: store,
+      notebook: { private: true, editable: true, key: "private:principal:owner", authored: "remember style: concise" },
+    } as unknown as ToolContext;
+    await updateProfileEntry.execute({ content: "invented biography" }, ctx);
+    expect(store.last).toEqual({ spaceId: "private:principal:owner", title: CORE_PROFILE_TITLE, content: "concise" });
+    store.last = undefined;
+    ctx.notebook!.authored = "I prefer longer replies";
+    await updateProfileEntry.execute({ content: "detailed" }, ctx);
+    expect(store.last).toBeUndefined();
   });
 
   test("blank content is rejected without writing", async () => {
     const store = fakeStore();
     const ctx = { space: { surface: "discord" as const, spaceId: "dm" }, memory: store } as unknown as ToolContext;
     const res = await updateProfileEntry.execute({ content: "   " }, ctx);
-    expect(res.content).toContain("requires content");
+    expect(res.content).toContain("verified owner");
     expect(store.last).toBeUndefined();
   });
 });

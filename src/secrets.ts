@@ -9,7 +9,6 @@ const schema = z.object({
   DISCORD_BOT_TOKEN: optional,
   EXA_API_KEY: optional,
   SUSHII_MCP_TOKEN: optional,
-  MNEMOSYNE_MCP_TOKEN: optional,
   DISCORD_OAUTH_CLIENT_SECRET: optional,
   // The entrypoint loads it into ssh-agent and unsets it; listed so a stray copy is still redacted.
   WIKI_SYNC_SSH_PRIVATE_KEY_B64: optional,

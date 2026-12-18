@@ -125,7 +125,7 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
       return;
     }
     // Populate community context before the first answer (once per process, best-effort).
-    await ensureCommunityScanned();
+    await ensureCommunityScanned().catch(() => logger.warn("Directory unavailable, continuing without scan"));
     // React "seen" onto the mention (best-effort — a failed ack must never block the turn).
     try {
       await client.react(event.id, SEEN_EMOJI);

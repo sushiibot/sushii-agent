@@ -58,8 +58,7 @@ channel and copy its ID.
 | `OPENAI_BASE_URL` | no | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint |
 | `OPENAI_MODEL` | no | `openai/gpt-6-luna` | Chat model with tool calling |
 | `OPENAI_CONTEXT_LIMIT` | no | `200000` | Working context budget in tokens |
-| `COMPACTION_MODEL` | no | Chat model | Summaries, durable fact extraction and Discord thread titles |
-| `MEMORY_DERIVER` | no | `1` | Set to `0` to disable automatic extraction from the author's text |
+| `COMPACTION_MODEL` | no | Chat model | Summaries and Discord thread titles |
 | `DATABASE_PATH` | no | `./data/sushii-agent.db` | SQLite path |
 | `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, Discord can still supply mentions and permitted REST history. Message caching, Discord wiki sync, server auto-scan, screening and the auto-mod trigger are off |
 | `TEAMS_PATH` | no | `./teams.json` | Team config, the only source of per-space configuration. A missing file means nothing is configured |
@@ -72,7 +71,6 @@ Optional integrations (see `src/config.ts`):
 - buzz: `BUZZ_PRIVATE_KEY`, `BUZZ_RELAY_URL`, `BUZZ_AUTH_TAG`, `BUZZ_DISPLAY_NAME`, `BUZZ_AVATAR_URL`
 - Wiki sync: `WIKI_SYNC_REPO_URL`, `WIKI_SYNC_HTTPS_TOKEN` (or `WIKI_SYNC_SSH_PRIVATE_KEY_B64`, read by
   the Docker entrypoint), other `WIKI_SYNC_*` tuning
-- Memory backend: `MNEMOSYNE_MCP_URL`, `MNEMOSYNE_MCP_TOKEN`. Without them, memory stays in SQLite.
 - sushii MCP tools: `SUSHII_MCP_URL`, `SUSHII_MCP_TOKEN`
 - Ops triage: `GRAFANA_BASE_URL`, `GRAFANA_API_TOKEN`, `LINEAR_API_KEY`, `LINEAR_TEAM_ID`
 - MCP server (always listens on `MCP_BRIDGE_PORT`, default `8787`): OAuth needs `DISCORD_OAUTH_CLIENT_ID`,
@@ -175,3 +173,36 @@ OPENAI_API_KEY=dummy bun test      # tests
 ```
 
 See [PRIVACY.md](PRIVACY.md) and [TOS.md](TOS.md) for the bot's privacy policy and terms.
+
+## Shared memory
+
+Discord moderators share one Markdown notebook per guild. In a group thread each speaker
+gets the same server directory and curated conventions. Current decisions in the thread
+take precedence. Consult the live rules, cases, member state and mod logs for current facts.
+The bot never automatically builds member profiles or saves a diary of moderator conversations.
+
+- Ask “Remember for the server that translation requests go to the localization team.”
+  The bot can also propose a note after a clear group decision. Review the exact before
+  and after values. Only the authorized requester can confirm, within 60 seconds.
+- Ask “Which notes did you use?” to inspect the current and previous injection. The previous
+  titles are held for up to 30 minutes in a bounded process cache. You can also ask
+  “Search server notes for translations.” Ask to update the existing title or forget
+  a note. Forgetting removes it from future recall. Earlier chat messages, transcripts,
+  legacy archives and backups have their own lifetimes.
+- Owner DMs on supported surfaces accept “remember style: concise”, “remember style:
+  detailed” or “forget style”. This never influences a guild conversation. Slack and Buzz
+  have no shared edit approval interface, so their shared notes are read-only.
+
+The memory tool offers inspect, read (title, search or list), write and delete. Overview
+is pinned. Small notebooks include the full set within the character budget. Larger ones use
+a temporary SQLite FTS5 index to select related notes. Up to five notes and the server
+directory travel as quoted user data outside the system prompt and transcript. Automated
+moderation receives none of this memory.
+
+Files live under `memory/` alongside the configured database. Protect the whole directory
+including the import marker with the same encrypted storage and backup controls as the DB.
+Edit the Markdown body in place, preserving the generated filename and title header.
+`_context.md` is the server directory. The first run archives old notes and directories in inactive legacy scopes. Unsupported rows remain in SQLite. Fresh scans build the active directories. Keep the marker on restore so
+forgotten notes cannot be imported again. Legacy Mnemosyne records can be exported offline
+with `python3 scripts/archive-mnemosyne.py SOURCE_DIRECTORY ARCHIVE_DIRECTORY`. Keep that
+archive outside the active notebook tree and restrict access to operators.

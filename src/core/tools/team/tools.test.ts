@@ -29,8 +29,8 @@ function ctx(
     privacyUnverified,
     owner: userId ? { userId, displayName: "x" } : null,
     memory: {
-      count: (sid: string) => memoryCounts[sid]?.entries ?? 0,
-      getServerContext: (sid: string) => memoryCounts[sid]?.context ?? null,
+      count: (sid: string) => memoryCounts[sid.replace(/^discord:/, "")]?.entries ?? 0,
+      getServerContext: (sid: string) => memoryCounts[sid.replace(/^discord:/, "")]?.context ?? null,
     },
   } as unknown as ToolContext;
 }
