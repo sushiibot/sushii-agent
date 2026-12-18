@@ -7,7 +7,7 @@ import {
 import { config } from "../../config.ts";
 import type { SpaceMemoryStore } from "../../core/contracts.ts";
 import { REQUEST, automaticSafe, eligibleTitle, explicitFact, hasSignals, reviewDiscussion, type Evidence } from "../../core/memory/dream.ts";
-import { sharedKey } from "../../core/memory/notebook.ts";
+import { isHistoricalTitle, sharedKey } from "../../core/memory/notebook.ts";
 import { DAY_MS } from "../../db/retention.ts";
 import { getLogger } from "../../logger.ts";
 
@@ -152,9 +152,11 @@ export async function dream(db: Database, client: Client<true>, store: SpaceMemo
         if (!hasSignals(rows)) return;
         const key = sharedKey("discord", thread.guildId);
         const titles = store.listTitles(key);
-        const related = store.search(key, rows.map(r => r.text).join(" "), 5)
+        const active = titles.filter(t => !isHistoricalTitle(t));
+        const related = store.search(key, rows.map(r => r.text).join(" "), 5 + titles.length - active.length)
+          .filter(n => !isHistoricalTitle(n.title)).slice(0, 5)
           .map(n => n.title + " — " + n.content.split("\nSources:")[0].slice(0, 900));
-        const plan = await review(rows, [...titles, ...related]);
+        const plan = await review(rows, [...active, ...related]);
         if (!plan || titles.some(t => t.toLowerCase() === plan.title.toLowerCase()) || !current(db, row)) return;
         const duplicate = store.search(key, plan.content, 5).some(note => note.content.split("\nSources:")[0] === plan.content);
         if (duplicate || JSON.stringify(await evidence(thread, row)) !== JSON.stringify(rows)) return;

@@ -14,7 +14,7 @@ export const memoryEntry: ToolEntry = {
   name: "memory",
   definition: {
     name: "memory",
-    description: "Shared reference notebook for this server. inspect shows current injection and previousTurn for the last answer or question in this thread, if available. read with no arguments lists titles, with query searches, with title reads one note. Write or delete only durable server-wide procedures, conventions and pointers. Save changes under the same title. Clear new Discord requests save the moderator’s literal wording with Undo. Edits, deletions and ambiguous saves require confirmation. Never save individual profiles, case evidence, sanctions, member IDs, credentials or current state. DMs only support inspecting reply style.",
+    description: "Shared reference notebook for this server. inspect shows current injection and previousTurn for the last answer or question in this thread, if available. read with no arguments lists titles, with query searches active notes and historical summaries, with title reads one note. Search here for past conventions, reasons and terminology before looking up original messages. Write or delete only durable server-wide procedures, conventions and pointers. Save changes under the same title. Clear new Discord requests save the moderator’s literal wording with Undo. Edits, deletions and ambiguous saves require confirmation. Never save individual profiles, case evidence, sanctions, member IDs, credentials or current state. DMs only support inspecting reply style.",
     parameters: {
       type: "object",
       properties: {

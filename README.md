@@ -192,7 +192,10 @@ The bot never automatically builds member profiles or saves a diary of moderator
   At most 30 recent messages are fetched. Flash selects a verbatim procedure and a later
   agreement from a different moderator. The bot rechecks both sources and current roles,
   skips incomplete discussions and existing titles, and posts the linked note with Undo.
-  It never backfills notes from historical searches.
+  Normal searches do not create memories. Operators can separately run the
+  [historical review](scripts/history/README.md) to consolidate past decisions, practices and open questions into searchable notes.
+  History entries stay out of automatic recall. Ask “Search historical notes for appeals
+  and show the original discussions.”
 - Ask “Find the earlier translation discussions, including older threads. Who agreed and
   what changed? Link the original messages.” The bot can group recent matches by thread,
   search Discord history, load neighboring messages and cite sources. Results depend on

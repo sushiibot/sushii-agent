@@ -169,3 +169,22 @@ test("only a new, explicit workflow can bypass the confirmation preview", async 
   await write();
   expect([saves, previews]).toEqual([1, 2]);
 });
+
+test("history remains searchable but never enters recall or follow-up context", async () => {
+  const title = "History · Appeals";
+  store.upsert(book.key, title, "Previously used Orchid for appeals.");
+  store.upsert(book.key, "Historical discussion index", "Older search terms");
+  book.authored = "Which appeals process?";
+  book.previous = { at: Date.now(), injectedTitles: [title], directoryIncluded: false };
+  const block = recallNotebook(store, book)!;
+  expect(JSON.parse(block).historicalCount).toBe(2);
+  expect(block).not.toContain("Orchid");
+  expect(block).not.toContain(title);
+  expect(book.included).toEqual([]);
+  expect((await memoryEntry.execute({ action: "read", query: "appeals" }, ctx)).content).toContain("Orchid");
+  for (let i = 0; i < 8; i++) store.upsert(book.key, "History · Appeals " + i, "Appeals appeals");
+  for (let i = 0; i < 5; i++) store.upsert(book.key, "Current " + i, "Details");
+  store.upsert(book.key, "Active", "Use Cedar for appeals.");
+  expect(recallNotebook(store, book)).toContain("Cedar");
+  expect(book.included).toEqual(["Active"]);
+});

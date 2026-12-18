@@ -31,7 +31,14 @@ use these messages for context, search, screening, moderation or wiki updates.
   moderators can save shared notes for use in other threads on the same server.
   The bot may send recent moderator discussions in eligible threads to the configured
   AI provider for background review. Explicit requests and agreed workflows can be
-  saved automatically with source links and a 24-hour Undo button. The bot does not automatically create member profiles from these conversations.
+  saved automatically with source links and a 24-hour Undo button.
+- **To find earlier discussions.** An operator can review older shared threads the bot
+  participated in. The review temporarily processes redacted moderator messages on the
+  host and through OpenRouter. Claude Opus through the operator’s Claude subscription
+  can consolidate de-identified paraphrases, month and discussion numbers. The operator
+  can save dated, searchable summaries with source references and remove them later.
+  These summaries are separate from automatic recall. The bot does not automatically
+  create member profiles from these conversations.
 
 We do not use message content to train machine learning or AI models, and we do not sell,
 share, or disclose it to third parties except as described above (our LLM provider) or as
