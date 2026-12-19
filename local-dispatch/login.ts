@@ -51,8 +51,13 @@ const server = Bun.serve({
   port: 43179,
   async fetch(request) {
     const url = new URL(request.url);
+    // Desktop links may open under localhost. Keep a single registered redirect URI.
+    if (url.pathname === "/connect" && (url.origin === origin || url.origin === "http://localhost:43179")) {
+      if (request.method === "GET" || request.method === "HEAD") {
+        return new Response(null, { status: 302, headers: { location: authorize, "cache-control": "no-store" } });
+      }
+    }
     if (url.origin !== origin || request.method !== "GET") return new Response("Invalid request", { status: 400 });
-    if (url.pathname === "/connect") return Response.redirect(authorize, 302);
     const code = url.searchParams.get("code");
     if (
       url.pathname !== "/callback" ||
