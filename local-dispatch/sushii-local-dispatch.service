@@ -4,7 +4,8 @@ After=network-online.target t3code.service
 
 [Service]
 Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.bun/bin/bun %h/sushii/sushii-agent/local-dispatch/daemon.ts %h/.config/sushii-local-dispatch/config.json
+UMask=0077
+ExecStart=%h/.local/share/mise/installs/node/24/bin/node --experimental-transform-types %h/sushii/sushii-agent/local-dispatch/daemon.ts %h/.config/sushii-local-dispatch/config.json
 WorkingDirectory=%h/sushii/sushii-agent
 Restart=always
 RestartSec=5

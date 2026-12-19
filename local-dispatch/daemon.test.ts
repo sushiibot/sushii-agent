@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { launchTask } from "./t3Mcp.ts";
+import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Daemon, runTask, StateFile, type DaemonConfig, type Spawn } from "./daemon.ts";
@@ -13,7 +14,11 @@ const CONFIG: DaemonConfig = {
 };
 const TASK = { id: "t1", project: "bot", title: "Fix it", prompt: "do the thing" };
 
-const fakeSpawn = (exitCode: number, stdout: string, stderr = ""): Spawn & { calls: { cmd: string[]; stdin: string }[] } => {
+const fakeSpawn = (
+  exitCode: number,
+  stdout: string,
+  stderr = "",
+): Spawn & { calls: { cmd: string[]; stdin: string }[] } => {
   const calls: { cmd: string[]; stdin: string }[] = [];
   const fn = (async (cmd: string[], stdin: string) => {
     calls.push({ cmd, stdin });
@@ -31,7 +36,14 @@ describe("runTask", () => {
       cmd: ["t3", "thread", "start", "/repos/bot", "-", "--title", "Fix it", "--worktree", "HEAD", "--wait", "--json"],
       stdin: "do the thing",
     });
-    expect(result).toEqual({ type: "finished", id: "t1", status: "completed", threadId: "mcp:1", reply: "done", error: undefined });
+    expect(result).toEqual({
+      type: "finished",
+      id: "t1",
+      status: "completed",
+      threadId: "mcp:1",
+      reply: "done",
+      error: undefined,
+    });
   });
 
   test("skips the worktree when the project opts out, and maps exit 2 to needs_input", async () => {
@@ -41,7 +53,7 @@ describe("runTask", () => {
     expect(result.status).toBe("needs_input");
   });
 
-  test("reports stderr when t3 prints no JSON, and unknown projects without spawning", async () => {
+  test("redacts stderr when t3 prints no JSON, and unknown projects without spawning", async () => {
     const spawn = fakeSpawn(1, "", "No T3 Code project matches '/repos/bot'.");
     expect((await runTask(CONFIG, TASK, spawn)).error).toContain("No T3 Code project matches");
     const unused = fakeSpawn(0, "{}");
@@ -80,4 +92,54 @@ describe("Daemon task handling", () => {
     await daemon.onMessage({ type: "ack", id: "gone" });
     expect(new StateFile(path).state).toEqual({ started: {}, finished: {} });
   });
+});
+
+test("MCP binds the configured project, one launch and only the requested run's answer", async () => {
+  const calls: string[] = [];
+  const result = await launchTask(TASK, { ...CONFIG.projects.bot, baseRef: "origin/main" }, async (name, args) => {
+    calls.push(name);
+    if (name === "t3_project_list")
+      return args.cursor === 0
+        ? { projects: [{ id: "old", workspaceRoot: "/repos/bot", archivedAt: "yesterday" }], nextCursor: 1 }
+        : { projects: [{ id: "p", workspaceRoot: "/repos/bot" }] };
+    if (name === "t3_thread_launch") {
+      expect(args).toEqual({
+        projectId: "p",
+        title: TASK.title,
+        message: TASK.prompt,
+        clientRequestId: TASK.id,
+        workspaceStrategy: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+      });
+      return { threadId: "t", runId: "r" };
+    }
+    expect(args).toMatchObject({ threadId: "t" });
+    if (name === "t3_thread_wait") return {};
+    const answer = { createdBy: "agent", text: "fixed", visibility: "local", status: "completed", runId: "r" };
+    return {
+      recentRuns: [{ runId: "r", status: "completed" }],
+      items: [
+        { ...answer, runId: "other", text: "private" },
+        { ...answer, subagentId: "sub", text: "private" },
+        answer,
+      ],
+    };
+  });
+  expect(calls).toEqual(["t3_project_list", "t3_project_list", "t3_thread_launch", "t3_thread_wait", "t3_thread_read"]);
+  expect(result.reply).toBe("fixed");
+});
+
+test("invalid credentials, unknown projects and corrupt replay state fail closed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dispatch-"));
+  try {
+    const file = join(dir, "bad");
+    writeFileSync(file, "");
+    expect(() => new StateFile(file)).toThrow();
+    const spawn = fakeSpawn(1, "", "secret");
+    await expect(runTask({ ...CONFIG, mcpTokenFile: file }, TASK, spawn)).rejects.toThrow();
+    await runTask(CONFIG, { ...TASK, project: "constructor" }, spawn);
+    expect(spawn.calls).toHaveLength(0);
+    expect((await runTask(CONFIG, TASK, spawn)).error).not.toContain("secret");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

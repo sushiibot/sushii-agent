@@ -1,5 +1,8 @@
 // Runs on the owner's machine: holds a WebSocket to sushii-agent and starts a T3 Code thread for
-// each dispatched task. Usage: bun local-dispatch/daemon.ts [config.json]
+// each dispatched task. Usage: node --experimental-transform-types local-dispatch/daemon.ts [config.json]
+import WebSocket from "ws";
+import { execFile } from "node:child_process";
+import { runMcpTask } from "./t3Mcp.ts";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,13 +12,19 @@ import type { DaemonMessage, DispatchedTask, ServerMessage } from "../src/localD
 const expandHome = (p: string) => (p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 
 const configSchema = z.object({
-  url: z.string().url(),
+  url: z
+    .string()
+    .url()
+    .refine((value) => new URL(value).protocol === "wss:"),
+  tailnetIp: z.string().ip({ version: "v4" }).optional(),
+  mcpTokenFile: z.string().optional(),
   tokenFile: z.string(),
   t3Bin: z.string().default("t3"),
   stateFile: z.string().default("~/.local/state/sushii-local-dispatch/state.json"),
   projects: z.record(
     z.object({
       path: z.string(),
+      baseRef: z.string().optional(),
       about: z.string().optional(),
       /** Off for ops work that should act on the live checkout rather than a throwaway branch. */
       worktree: z.boolean().default(true),
@@ -24,7 +33,7 @@ const configSchema = z.object({
 });
 export type DaemonConfig = z.infer<typeof configSchema>;
 
-type Finished = Extract<DaemonMessage, { type: "finished" }>;
+export type Finished = Extract<DaemonMessage, { type: "finished" }>;
 
 interface State {
   started: Record<string, { title: string; startedAt: number }>;
@@ -37,33 +46,50 @@ export class StateFile {
   constructor(private readonly path: string) {
     try {
       this.state = JSON.parse(readFileSync(path, "utf8")) as State;
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       this.state = { started: {}, finished: {} };
     }
   }
   save(): void {
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state, null, 2));
+    writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
     renameSync(tmp, this.path);
   }
 }
 
 export type Spawn = (cmd: string[], stdin: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
-const bunSpawn: Spawn = async (cmd, stdin) => {
-  const proc = Bun.spawn(cmd, { stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  return { exitCode, stdout, stderr };
-};
+const cliSpawn: Spawn = ([bin, ...args], stdin) =>
+  new Promise((resolve) => {
+    const child = execFile(bin, args, { timeout: 45 * 60_000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ exitCode: err ? Number(err.code) || 1 : 0, stdout, stderr });
+    });
+    child.stdin?.on("error", () => {}).end(stdin);
+  });
 
 /** Runs one task through `t3 thread start --wait --json` and maps its outcome to a `finished` message. */
-export async function runTask(config: DaemonConfig, task: DispatchedTask, spawn: Spawn = bunSpawn): Promise<Finished> {
+export async function runTask(config: DaemonConfig, task: DispatchedTask, spawn: Spawn = cliSpawn): Promise<Finished> {
   const project = config.projects[task.project];
-  if (!project) return { type: "finished", id: task.id, status: "failed", error: `No local project named "${task.project}".` };
+  if (!Object.hasOwn(config.projects, task.project) || !project)
+    return { type: "finished", id: task.id, status: "failed", error: `No local project named "${task.project}".` };
 
+  if (config.mcpTokenFile) {
+    let token: string | undefined;
+    try {
+      token = readFileSync(expandHome(config.mcpTokenFile), "utf8").trim();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    // Choose once, before launch. Never retry an ambiguous MCP failure via CLI.
+    if (token !== undefined) {
+      if (!token) throw Error("Empty MCP token");
+      return runMcpTask(task, { ...project, path: expandHome(project.path) }, token);
+    }
+  }
   const cmd = [config.t3Bin, "thread", "start", expandHome(project.path), "-", "--title", task.title];
-  if (project.worktree) cmd.push("--worktree", "HEAD");
+  if (project.worktree) cmd.push("--worktree", project.baseRef ?? "HEAD");
   cmd.push("--wait", "--json");
 
   const { exitCode, stdout, stderr } = await spawn(cmd, task.prompt);
@@ -73,14 +99,19 @@ export async function runTask(config: DaemonConfig, task: DispatchedTask, spawn:
   } catch {
     out = undefined;
   }
-  const status = exitCode === 0 ? "completed" : exitCode === 2 ? "needs_input" : "failed";
+  const status = exitCode === 0 && out?.threadId ? "completed" : exitCode === 2 ? "needs_input" : "failed";
   return {
     type: "finished",
     id: task.id,
     status,
     threadId: out?.threadId,
-    reply: out?.reply ?? undefined,
-    error: out?.error ?? (out ? undefined : (stderr || stdout).trim().slice(-1500) || `t3 exited with ${exitCode}`),
+    reply: status === "completed" ? (out?.reply ?? undefined) : undefined,
+    error:
+      status !== "failed"
+        ? undefined
+        : stderr.includes("No T3 Code project matches")
+          ? "No T3 Code project matches this project."
+          : "Check T3 Code for the run before retrying.",
   };
 }
 
@@ -97,7 +128,7 @@ export class Daemon {
     private readonly config: DaemonConfig,
     private readonly token: string,
     private readonly store: StateFile,
-    private readonly spawn: Spawn = bunSpawn,
+    private readonly spawn: Spawn = cliSpawn,
   ) {
     // A run that was in flight when the daemon last stopped has no result to report.
     for (const [id, s] of Object.entries(store.state.started)) {
@@ -126,8 +157,12 @@ export class Daemon {
   }
 
   private connect(): void {
-    // Bun accepts a headers option here; the DOM WebSocket typings don't declare it.
-    const ws = new WebSocket(this.config.url, { headers: { Authorization: `Bearer ${this.token}` } } as unknown as string[]);
+    const ip = this.config.tailnetIp;
+    const ws = new WebSocket(this.config.url, {
+      headers: { Authorization: `Bearer ${this.token}` },
+      family: 4,
+      lookup: ip ? (_host, _options, cb) => cb(null, ip, 4) : undefined,
+    });
     this.ws = ws;
     ws.addEventListener("open", () => {
       console.log("connected");
@@ -144,7 +179,9 @@ export class Daemon {
     ws.addEventListener("close", (event) => {
       if (this.ws !== ws) return;
       this.ws = undefined;
-      console.warn(`disconnected (${event.code}${event.reason ? ` ${event.reason}` : ""}); retrying in ${this.backoff / 1000}s`);
+      console.warn(
+        `disconnected (${event.code}${event.reason ? ` ${event.reason}` : ""}); retrying in ${this.backoff / 1000}s`,
+      );
       setTimeout(() => this.connect(), this.backoff);
       this.backoff = Math.min(this.backoff * 2, MAX_BACKOFF_MS);
     });
@@ -174,13 +211,18 @@ export class Daemon {
     this.store.state.started[task.id] = { title: task.title, startedAt: Date.now() };
     this.store.save();
     this.send({ type: "accepted", id: task.id });
-    console.log(`task ${task.id.slice(0, 8)} → ${task.project}: ${task.title}`);
+    console.log(`task ${task.id.slice(0, 8)} → ${task.project}`);
 
     let result: Finished;
     try {
       result = await runTask(this.config, task, this.spawn);
-    } catch (err) {
-      result = { type: "finished", id: task.id, status: "failed", error: err instanceof Error ? err.message : String(err) };
+    } catch {
+      result = {
+        type: "finished",
+        id: task.id,
+        status: "failed",
+        error: "Check T3 Code and the local MCP authorization before retrying.",
+      };
     }
     console.log(`task ${task.id.slice(0, 8)} ${result.status}`);
     this.store.state.finished[task.id] = result;
