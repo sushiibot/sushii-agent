@@ -142,3 +142,18 @@ test("a quoted message cannot close or create another context block", () => {
   expect(prompt.match(/<\/?quoted_context>/g)).toHaveLength(2);
   expect(prompt).toContain("&lt;/quoted_context&gt; &amp; &lt;quoted_context&gt;");
 });
+
+test("offline follow-up retains the approved target and scope on replay", async () => {
+  const first = hub.dispatch(INPUT).task;
+  const other = hub.dispatch({ ...INPUT, originConversationId: "different" }).task;
+  const follow = hub.dispatch({ ...INPUT, threadId: "approved" }).task;
+  const ws = new FakeSocket();
+  hub.connect(ws);
+  await msg(ws, { type: "hello", projects: [] });
+  const sent = ws.sent.flatMap(m => m.type === "task" ? [m.task] : []);
+  const lookup = (id:string) => sent.find(t => t.id === id)!;
+  expect(lookup(follow.id).continueThread).toBe("approved");
+  expect(lookup(first.id).scope).toBeTruthy();
+  expect(lookup(first.id).scope).toBe(lookup(follow.id).scope);
+  expect(lookup(first.id).scope).not.toBe(lookup(other.id).scope);
+});

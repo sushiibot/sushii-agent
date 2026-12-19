@@ -14,9 +14,9 @@ const HEADINGS: Record<string, string> = {
 
 export function formatTaskResult(task: LocalTask): string {
   const heading = `${HEADINGS[task.status] ?? `Local task ${task.status}`}: **${task.title}** (\`${task.project}\`)`;
-  const footer = task.threadId ? `-# T3 thread \`${task.threadId}\`` : "";
+  const footer = `-# Task \`${task.id.slice(0, 8)}\``;
   const room = MAX_MESSAGE - heading.length - footer.length - 4;
-  let body = (task.result ?? "").trim() || "(no reply)";
+  let body = (task.result ?? "").trim() || (task.status === "needs_input" ? "Continue on your desktop." : "Check T3 Code for details.");
   if (body.length > room) body = `${body.slice(0, room - 1)}…`;
   return [heading, body, footer].filter(Boolean).join("\n");
 }

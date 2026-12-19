@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getLogger } from "../logger.ts";
 import { daemonMessageSchema, type DispatchedTask, type ProjectInfo, type ServerMessage } from "./protocol.ts";
 import type { LocalTask, LocalTaskStore } from "./store.ts";
@@ -20,6 +20,7 @@ export interface DispatchInput {
   originSurface: string;
   originConversationId: string;
   createdBy: string;
+  threadId?: string;
 }
 
 const TERMINAL = new Set<LocalTask["status"]>(["completed", "failed", "needs_input"]);
@@ -35,6 +36,10 @@ export class LocalDispatchHub {
 
   get online(): boolean {
     return this.socket !== undefined;
+  }
+
+  latestDiscord(owner: string, conversation: string) {
+    return this.store.latestDiscord(owner, conversation);
   }
 
   projects(): ProjectInfo[] {
@@ -111,7 +116,11 @@ export class LocalDispatchHub {
   }
 
   private sendTask(socket: DispatchSocket, task: LocalTask): void {
-    const payload: DispatchedTask = { id: task.id, project: task.project, title: task.title, prompt: task.prompt };
+    const scope = createHash("sha256").update(JSON.stringify([task.originSurface, task.createdBy, task.originConversationId])).digest("hex");
+    const payload: DispatchedTask = {
+      id: task.id, project: task.project, title: task.title, prompt: task.prompt,
+      scope, continueThread: task.threadId ?? undefined,
+    };
     this.send(socket, { type: "task", task: payload });
     if (task.status === "queued") this.store.update(task.id, { status: "sent" });
   }
@@ -145,7 +154,7 @@ export function buildLocalPrompt(input: { instructions: string; context?: string
   }
   parts.push(
     "",
-    `The owner requested this from ${input.surfaceLabel} via sushii-agent. Your final message is posted back there. Keep secrets and private details out of it. End with a short summary of what was wrong, what you changed, and anything left to do.`,
+    `The owner requested this from ${input.surfaceLabel} via sushii-agent. Your final message is posted back there. Do not browse or quote other sessions. Keep secrets, raw logs, private details and internal reasoning out of the Discord summary. End with a short summary of what was wrong, what you changed, and anything left to do.`,
   );
   return parts.join("\n");
 }

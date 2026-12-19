@@ -47,3 +47,16 @@ Without a token file the daemon uses the installed `t3 thread start` CLI. An MCP
 triggers a second launch through the CLI. Both paths use the configured base ref (default HEAD)
 for new worktrees. The daemon reports a failure if it restarts mid-run or cannot confirm the
 result within 45 minutes. Check T3 Code before retrying because the session may still be running.
+
+## Using it in Discord
+
+Reply to a bug report with “Can you debug this?” or “Reproduce this and add a regression test.”
+New sessions have a `[Sushii]` prefix. The owner can ask “How’s that fix going?” to check the
+last recorded task status in the same conversation. This checks the dispatch queue without
+reading the T3 transcript. No approval is needed for a status check.
+
+“Try another approach” requires a fresh DM approval and continues the latest completed MCP
+task here. The desktop keeps the last project, session and run IDs for up to 512 conversation
+bindings. It refuses a missing binding, a different project, or a session with a newer run.
+If the session needs input, continue in T3 Code. Anyone who can read the original Discord thread
+can see the returned summary. Review the destination and prompt before approving.

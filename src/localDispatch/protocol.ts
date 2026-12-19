@@ -28,6 +28,9 @@ export interface DispatchedTask {
   project: string;
   title: string;
   prompt: string;
+  /** Server-derived owner/conversation binding, never supplied by the model. */
+  scope?: string;
+  continueThread?: string;
 }
 
 export type ServerMessage =

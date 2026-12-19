@@ -2,7 +2,7 @@
 // each dispatched task. Usage: node --experimental-transform-types local-dispatch/daemon.ts [config.json]
 import WebSocket from "ws";
 import { execFile } from "node:child_process";
-import { runMcpTask } from "./t3Mcp.ts";
+import { runMcpTask, type Binding } from "./t3Mcp.ts";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -36,6 +36,7 @@ export type DaemonConfig = z.infer<typeof configSchema>;
 export type Finished = Extract<DaemonMessage, { type: "finished" }>;
 
 interface State {
+  bindings?: Record<string, Binding>;
   started: Record<string, { title: string; startedAt: number }>;
   /** Results not yet acked by the server; re-sent on every reconnect. */
   finished: Record<string, Finished>;
@@ -70,7 +71,12 @@ const cliSpawn: Spawn = ([bin, ...args], stdin) =>
   });
 
 /** Runs one task through `t3 thread start --wait --json` and maps its outcome to a `finished` message. */
-export async function runTask(config: DaemonConfig, task: DispatchedTask, spawn: Spawn = cliSpawn): Promise<Finished> {
+export async function runTask(
+  config: DaemonConfig,
+  task: DispatchedTask,
+  spawn: Spawn = cliSpawn,
+  binding?: Binding,
+): Promise<Finished & { runId?: string }> {
   const project = config.projects[task.project];
   if (!Object.hasOwn(config.projects, task.project) || !project)
     return { type: "finished", id: task.id, status: "failed", error: `No local project named "${task.project}".` };
@@ -85,10 +91,11 @@ export async function runTask(config: DaemonConfig, task: DispatchedTask, spawn:
     // Choose once, before launch. Never retry an ambiguous MCP failure via CLI.
     if (token !== undefined) {
       if (!token) throw Error("Empty MCP token");
-      return runMcpTask(task, { ...project, path: expandHome(project.path) }, token);
+      return runMcpTask(task, { ...project, path: expandHome(project.path) }, token, binding);
     }
   }
-  const cmd = [config.t3Bin, "thread", "start", expandHome(project.path), "-", "--title", task.title];
+  if (task.continueThread !== undefined) throw Error("Follow-ups require MCP");
+  const cmd = [config.t3Bin, "thread", "start", expandHome(project.path), "-", "--title", "[Sushii] " + task.title];
   if (project.worktree) cmd.push("--worktree", project.baseRef ?? "HEAD");
   cmd.push("--wait", "--json");
 
@@ -215,13 +222,24 @@ export class Daemon {
 
     let result: Finished;
     try {
-      result = await runTask(this.config, task, this.spawn);
+      const scope = task.scope;
+      const bindings = (this.store.state.bindings ??= {});
+      const { runId, ...finished } = await runTask(this.config, task, this.spawn, scope ? bindings[scope] : undefined);
+      if (scope && runId && finished.threadId && finished.status === "completed") {
+        delete bindings[scope];
+        bindings[scope] = { project: task.project, threadId: finished.threadId, runId };
+        const keys = Object.keys(bindings);
+        if (keys.length > 512) delete bindings[keys[0]];
+      }
+      result = finished;
     } catch {
       result = {
         type: "finished",
         id: task.id,
         status: "failed",
-        error: "Check T3 Code and the local MCP authorization before retrying.",
+        error: task.continueThread
+          ? "Could not verify the original session or follow-up. Check T3 Code before retrying."
+          : "Check T3 Code and the local MCP authorization before retrying.",
       };
     }
     console.log(`task ${task.id.slice(0, 8)} ${result.status}`);

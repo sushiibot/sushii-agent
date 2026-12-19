@@ -299,7 +299,7 @@ export async function runLoop(
     const resultByCallId = new Map<string, string>();
     for (const group of [timeoutCalls, otherCalls]) {
       // Preserve draft order even if policy checks resolve out of order.
-      const width = group.some(c => c.toolName === "memory" || toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
+      const width = group.some(c => c.toolName === "dispatch_local_task" || c.toolName === "memory" || toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
         ? 1 : MAX_PARALLEL_TOOLS;
       for (let i = 0; i < group.length; i += width) {
         const results = await Promise.all(group.slice(i, i + width).map(runOne));

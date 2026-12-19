@@ -33,7 +33,19 @@ describe("runTask", () => {
     const spawn = fakeSpawn(0, JSON.stringify({ threadId: "mcp:1", status: "completed", reply: "done", error: null }));
     const result = await runTask(CONFIG, TASK, spawn);
     expect(spawn.calls[0]).toEqual({
-      cmd: ["t3", "thread", "start", "/repos/bot", "-", "--title", "Fix it", "--worktree", "HEAD", "--wait", "--json"],
+      cmd: [
+        "t3",
+        "thread",
+        "start",
+        "/repos/bot",
+        "-",
+        "--title",
+        "[Sushii] Fix it",
+        "--worktree",
+        "HEAD",
+        "--wait",
+        "--json",
+      ],
       stdin: "do the thing",
     });
     expect(result).toEqual({
@@ -103,9 +115,9 @@ test("MCP binds the configured project, one launch and only the requested run's 
         ? { projects: [{ id: "old", workspaceRoot: "/repos/bot", archivedAt: "yesterday" }], nextCursor: 1 }
         : { projects: [{ id: "p", workspaceRoot: "/repos/bot" }] };
     if (name === "t3_thread_launch") {
-      expect(args).toEqual({
+      expect(args).toMatchObject({
         projectId: "p",
-        title: TASK.title,
+        title: "[Sushii] Fix it",
         message: TASK.prompt,
         clientRequestId: TASK.id,
         workspaceStrategy: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
@@ -113,19 +125,60 @@ test("MCP binds the configured project, one launch and only the requested run's 
       return { threadId: "t", runId: "r" };
     }
     expect(args).toMatchObject({ threadId: "t" });
-    if (name === "t3_thread_wait") return {};
-    const answer = { createdBy: "agent", text: "fixed", visibility: "local", status: "completed", runId: "r" };
-    return {
-      recentRuns: [{ runId: "r", status: "completed" }],
-      items: [
-        { ...answer, runId: "other", text: "private" },
-        { ...answer, subagentId: "sub", text: "private" },
-        answer,
-      ],
-    };
+    expect(name).toBe("t3_thread_wait");
+    return { threadId: "t", runId: "r", status: "completed", timedOut: false, output: { summary: "fixed" } };
   });
-  expect(calls).toEqual(["t3_project_list", "t3_project_list", "t3_thread_launch", "t3_thread_wait", "t3_thread_read"]);
+  expect(calls).toEqual(["t3_project_list", "t3_project_list", "t3_thread_launch", "t3_thread_wait"]);
   expect(result.reply).toBe("fixed");
+});
+
+test("follow-ups require a local binding and unchanged idle project session, only returning its new summary", async () => {
+  const task = { ...TASK, continueThread: "t" };
+  const binding = { threadId: "t", runId: "old", project: "bot" };
+  const thread = {
+    threadId: "t",
+    projectId: "p",
+    activeRunId: null,
+    latestRunId: "old",
+    readOnly: false,
+    archived: false,
+    pendingRequestCount: 0,
+  };
+  let sends = 0;
+  let returnedRun = "new";
+  const call = async (name: string, args: Record<string, unknown>) => {
+    switch (name) {
+      case "t3_project_list":
+        return { projects: [{ id: "p", workspaceRoot: "/repos/bot" }] };
+      case "t3_thread_read":
+        return { thread, items: [{ text: "unrelated history" }] };
+      case "t3_thread_send":
+        expect(args.threadId).toBe("t");
+        sends++;
+        return { delivery: "started", threadId: "t", runId: "new" };
+      case "t3_thread_wait":
+        return {
+          threadId: "t",
+          runId: returnedRun,
+          status: "completed",
+          timedOut: false,
+          output: { summary: "safe", trace: "private" },
+        };
+      default:
+        throw Error("unexpected");
+    }
+  };
+  const run = () => launchTask(task, CONFIG.projects.bot, call, binding);
+  await expect(launchTask(task, CONFIG.projects.bot, call)).rejects.toThrow();
+  await expect(launchTask({ ...task, continueThread: "other" }, CONFIG.projects.bot, call, binding)).rejects.toThrow();
+  thread.latestRunId = "private";
+  await expect(run()).rejects.toThrow();
+  expect(sends).toBe(0);
+  thread.latestRunId = "old";
+  expect((await run()).reply).toBe("safe");
+  returnedRun = "private";
+  await expect(run()).rejects.toThrow();
+  await expect(runTask(CONFIG, task, fakeSpawn(0, "{}"))).rejects.toThrow();
 });
 
 test("invalid credentials, unknown projects and corrupt replay state fail closed", async () => {

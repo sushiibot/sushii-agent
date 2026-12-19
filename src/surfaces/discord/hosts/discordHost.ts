@@ -171,7 +171,7 @@ export class DiscordHost {
     // Keep the prompt out of the originating thread, where other members could see it.
     const message = await this.client.users.send(ownerId, {
       content: [
-        "**Approve a full-access T3 Code task?** Review the attached project, title and exact prompt.",
+        request.followUp ? "**Continue the last full-access T3 Code task in this conversation?** Review the attached follow-up." : "**Approve a full-access T3 Code task?** Review the attached project, title and exact prompt.",
         `The final reply will be posted to <https://discord.com/channels/${this.guildId}/${conversationId}>.`,
         "Approval expires in two minutes. An offline machine will run the task when it reconnects.",
       ].join("\n"),

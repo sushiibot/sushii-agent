@@ -142,6 +142,7 @@ export interface DiscordImageSource {
 }
 
 export interface LocalTaskApproval {
+  followUp?: boolean;
   ownerId: string;
   conversationId: string;
   project: string;
