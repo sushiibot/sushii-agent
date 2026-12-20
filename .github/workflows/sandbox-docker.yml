@@ -1,0 +1,84 @@
+name: Build and release sandbox image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile.sandbox
+      - package.json
+      - bun.lock
+      - tsconfig.json
+      - src/sandbox/types.ts
+      - src/sandbox/workPath.ts
+      - src/sandbox/output.ts
+      - src/sandbox/sidecarServer.ts
+      - src/sandbox/sidecarMain.ts
+      - .github/workflows/sandbox-docker.yml
+  pull_request:
+    paths:
+      - Dockerfile.sandbox
+      - package.json
+      - bun.lock
+      - tsconfig.json
+      - src/sandbox/types.ts
+      - src/sandbox/workPath.ts
+      - src/sandbox/output.ts
+      - src/sandbox/sidecarServer.ts
+      - src/sandbox/sidecarMain.ts
+      - .github/workflows/sandbox-docker.yml
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: Install poppler-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: bun install --frozen-lockfile
+      - run: bunx tsc --noEmit
+      - run: bun test src/sandbox/sandbox.test.ts
+        env:
+          DISCORD_BOT_TOKEN: test-token
+          OPENAI_API_KEY: test-key
+
+  build:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: sushiibot/sushii-workflows/.github/workflows/build-verified.yml@3bb8de95bb1bdc4c5368aac3be8af86118290097
+    with:
+      image_name: ghcr.io/sushiibot/sushii-agent-sandbox
+      dockerfile: Dockerfile.sandbox
+      artifact_name: sushii-agent-sandbox-build-evidence
+
+  release:
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      statuses: write
+      id-token: write
+      attestations: write
+    uses: sushiibot/sushii-workflows/.github/workflows/release-auto.yml@3bb8de95bb1bdc4c5368aac3be8af86118290097
+    with:
+      target: sandbox
+      image_name: ghcr.io/sushiibot/sushii-agent-sandbox
+      artifact_digest: ${{ needs.build.outputs.artifact_digest }}
+      artifact_name: sushii-agent-sandbox-build-evidence
+    secrets:
+      SUSHII_CI_PRIVATE_KEY: ${{ secrets.SUSHII_CI_PRIVATE_KEY }}
