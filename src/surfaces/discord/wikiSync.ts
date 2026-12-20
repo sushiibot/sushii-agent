@@ -4,7 +4,8 @@ import { getDb } from "../../db/index.ts";
 import { getLogger } from "../../logger.ts";
 import { getUnprocessedMessages, type WikiSyncMessage } from "../../db/wikiSync.ts";
 import type { WikiRepo } from "../../modules/wiki-sync/git.ts";
-import type { FetchedAttachment, Replacement, WikiSyncContext } from "../../modules/wiki-sync/context.ts";
+import { discordMessageAttachments } from "../../utils/flattenMessage.ts";
+import type { Replacement, WikiSyncContext } from "../../modules/wiki-sync/context.ts";
 import type { WikiSource } from "../../modules/wiki-sync/sources.ts";
 import { buildRecapBody, buildStatusContent, deriveWebUrl } from "../../modules/wiki-sync/notify.ts";
 
@@ -90,12 +91,9 @@ export function createDiscordWikiSyncContext(client: Client, source: WikiSource)
         // API re-fetch per message.
         if (!message.content.includes(CDN_MARKER)) return [];
         const channel = await client.channels.fetch(message.channelId);
-        if (!channel || !channel.isTextBased()) return [];
-        const fresh = await channel.messages.fetch(message.messageId);
-        // Only `message.attachments`, not Components V2 media — wiki-sync only sweeps human messages.
-        return [...fresh.attachments.values()].map(
-          (a): FetchedAttachment => ({ id: a.id, name: a.name, url: a.url, contentType: a.contentType, size: a.size }),
-        );
+        if (!channel?.isTextBased() || channel.isDMBased() || channel.guildId !== guildId) return [];
+        const fresh = await channel.messages.fetch({ message: message.messageId, force: true });
+        return discordMessageAttachments(fresh);
       },
       rewriteAttachmentLinks(content: string, replacements: Map<string, Replacement>) {
         return content.replace(CDN_LABEL_URL_RE, (full, _url, attachmentId) => {

@@ -24,7 +24,7 @@ import {
 } from "discord.js";
 import { AutoModerationActionType, AutoModerationRuleTriggerType } from "discord-api-types/v10";
 import type { GuildConfig } from "../../../guildConfig.ts";
-import { discordImageUrls } from "../../../utils/flattenMessage.ts";
+import { discordImageUrls, discordMessageAttachments } from "../../../utils/flattenMessage.ts";
 import { renderDiscordText } from "../render.ts";
 import "../../../core/tools/hosts.ts";
 import "../../../core/tools/discord/enforcement.ts";
@@ -43,6 +43,7 @@ import type {
   DiscordChannelInfo,
   DiscordDeleteMessagesResult,
   DiscordGuildInfo,
+  DiscordImageSource,
   DiscordMemberInfo,
   DiscordMessageResult,
   DiscordModerationConfig,
@@ -771,13 +772,21 @@ export class DiscordHost {
     }
   }
 
-  async fetchMessageImageUrls(source: { channelId: string; messageId: string }): Promise<string[] | { error: string }> {
+  fetchMessageImageUrls(source: DiscordImageSource) {
+    return this.fetchLiveMessage(source, discordImageUrls);
+  }
+
+  fetchMessageAttachments(source: DiscordImageSource) {
+    return this.fetchLiveMessage(source, discordMessageAttachments);
+  }
+
+  private async fetchLiveMessage<T>(source: DiscordImageSource, collect: (message: import("discord.js").Message) => T): Promise<T | { error: string }> {
     try {
       const channel = await this.client.channels.fetch(source.channelId);
       if (!channel?.isTextBased()) return { error: `Channel ${source.channelId} is not a text channel` };
       if (channel.isDMBased() || channel.guildId !== this.guildId) return { error: "That message is outside this server." };
       const message = await channel.messages.fetch({ message: source.messageId, force: true });
-      return discordImageUrls(message);
+      return collect(message);
     } catch (err) {
       return { error: `Failed to fetch message: ${err}` };
     }

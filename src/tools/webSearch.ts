@@ -1,6 +1,7 @@
 import Exa from "exa-js";
 import { secrets } from "../secrets.ts";
-import { config } from "../config.ts";
+import { formatPdfResult, inspectPdfBuffer, PdfError } from "../utils/pdf.ts";
+import { probePdfBytes, validatePublicUrl } from "../utils/pdfDownload.ts";
 
 let client: Exa | null | undefined;
 
@@ -54,6 +55,9 @@ export async function webSearch(args: WebSearchArgs): Promise<WebSearchResultIte
 
 interface FetchUrlContentArgs {
   url: string;
+  outputBudget?: number;
+  allowDirectPdf?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface UrlContentResult {
@@ -62,6 +66,7 @@ export interface UrlContentResult {
   publishedDate: string | null;
   text: string;
   truncated: boolean;
+  pdf?: boolean;
 }
 
 const MAX_CONTENT_CHARS = 8000;
@@ -76,10 +81,26 @@ function isFetchableUrl(url: string): boolean {
 }
 
 export async function fetchUrlContent(args: FetchUrlContentArgs): Promise<UrlContentResult | { error: string }> {
-  const exa = getClient();
-  if (!exa) return { error: "Web search is not configured (missing EXA_API_KEY)" };
   if (!isFetchableUrl(args.url)) return { error: `Invalid URL: ${args.url} — must be an http or https URL` };
 
+  try {
+    args.signal?.throwIfAborted();
+    if (args.allowDirectPdf === false) {
+      // Auto-mod can reject unsafe literals without resolving or connecting to the supplied host.
+      validatePublicUrl(new URL(args.url));
+    } else {
+      const bytes = await probePdfBytes(args.url, args.signal);
+      if (bytes) {
+        const pdf = await inspectPdfBuffer(bytes, { outputBudget: args.outputBudget, signal: args.signal });
+        return { title: null, url: args.url, publishedDate: null, text: formatPdfResult(pdf), truncated: pdf.nextPage !== null, pdf: true };
+      }
+    }
+  } catch (err) {
+    return { error: err instanceof PdfError ? err.message : "Unable to inspect this PDF." };
+  }
+
+  const exa = getClient();
+  if (!exa) return { error: "Web search is not configured (missing EXA_API_KEY)" };
   try {
     const res = await exa.getContents([args.url], { text: { maxCharacters: MAX_CONTENT_CHARS } });
     const r = res.results[0];

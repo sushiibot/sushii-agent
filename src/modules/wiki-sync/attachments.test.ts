@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WikiSyncMessage } from "../../db/wikiSync.ts";
+import { hasPoppler, syntheticPdf } from "../../utils/__fixtures__/pdf.ts";
 import { materializeMessageAttachments, runSpawn } from "./attachments.ts";
 
 // A minimal, valid, blank-page PDF: enough for pdftotext to extract zero text and pdftoppm to
@@ -260,4 +261,39 @@ describe("materializeMessageAttachments", () => {
     // Runs forever without SIGKILL; ~200ms with it. A generous bound avoids CI flakiness.
     expect(elapsed).toBeLessThan(2000);
   });
+});
+
+test.skipIf(!hasPoppler)("mixed PDFs expose extracted text and only the substantial image pages", async () => {
+  const bytes = syntheticPdf([
+    { lines: ["A synthetic PDF with enough text to select the text extraction path."], images: [16] },
+    { lines: ["The screenshot is here."], images: [128] },
+  ]);
+  globalThis.fetch = (async () => new Response(new Uint8Array(bytes))) as unknown as typeof fetch;
+  const url = "https://cdn.discordapp.com/attachments/1/42/report.pdf";
+  const src = source([{ id: "42", name: "report.pdf", url, contentType: "application/pdf", size: bytes.length }]);
+  const content = await materializeMessageAttachments(src, dir, msg({ content: `[file: report.pdf](${url})` }));
+  const txt = join(dir, "555", "42-report.pdf.txt");
+  const png = join(dir, "555", "42-pg-2.png");
+  expect(content).toBe(`[file: report.pdf](${txt}) pages: ${png}`);
+  expect(await readFile(txt, "utf8")).toContain("The screenshot is here.");
+  expect(existsSync(png)).toBe(true);
+});
+
+test.skipIf(!hasPoppler)("wiki renders the CropBox for mixed and text-free PDFs, including later pages", async () => {
+  for (const mixed of [true, false]) {
+    const bytes = syntheticPdf([
+      { lines: mixed ? ["A synthetic PDF with enough text to select the text extraction path."] : [] },
+      { images: [96], mediaBox: [9999, 9999], cropBox: [100, 100] },
+    ]);
+    globalThis.fetch = (async () => new Response(new Uint8Array(bytes))) as unknown as typeof fetch;
+    const id = mixed ? "42" : "43";
+    const url = `https://cdn.discordapp.com/attachments/1/${id}/report.pdf`;
+    const src = source([{ id, name: "report.pdf", url, contentType: "application/pdf", size: bytes.length }]);
+    const content = await materializeMessageAttachments(src, dir, msg({ content: `[file: report.pdf](${url})` }));
+    const path = join(dir, "555", `${id}-pg-2.png`);
+    expect(content).toContain(path);
+    expect(content).toContain(mixed ? "report.pdf.txt" : "43-pg-1.png");
+    const png = await readFile(path);
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([209, 209]);
+  }
 });

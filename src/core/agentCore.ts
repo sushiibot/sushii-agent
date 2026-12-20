@@ -80,7 +80,7 @@ function systemNoteMessage(text: string): ConversationData["messages"][number] {
 function triggerImages(inbound: InboundMessage): string[] {
   // Slack private file URLs need authentication and must never be sent to a provider.
   if (inbound.conversation.surface !== "discord") return [];
-  return (inbound.attachments ?? []).filter((a) => a.kind === "image").slice(0, 6).map((a) => a.url);
+  return (inbound.attachments ?? []).filter((a) => a.kind === "image").map((a) => a.url);
 }
 
 function modelInput(inbound: InboundMessage): string {
@@ -218,6 +218,7 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     if (!turn.serverScan) fireHook(deps.hooks, "onTurnStart", { conversation, author: turn.initiator });
 
+    toolContextBase.autoMod = autoMod;
     toolContextBase.notebook = notebook;
     const checkpoint = (history: typeof messages, reset: boolean) => {
       deps.store.save(conversation, reset

@@ -1,8 +1,10 @@
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { AttachmentSource, FetchedAttachment, Replacement } from "./context.ts";
 import type { WikiSyncMessage } from "../../db/wikiSync.ts";
-import { childEnv } from "../../childEnv.ts";
+import { pdfInfo, pdfImageCounts, renderPdfPage, runPdfSpawn } from "../../utils/pdf.ts";
+import { fetchPdfBytes, fetchPublicResponse, readLimitedBytes } from "../../utils/pdfDownload.ts";
+import { isPdf } from "../../utils/attachmentUrls.ts";
 import { getLogger } from "../../logger.ts";
 
 const logger = getLogger("wiki-sync:attachments");
@@ -10,7 +12,6 @@ const logger = getLogger("wiki-sync:attachments");
 const MAX_BYTES = Number(Bun.env.WIKI_SYNC_ATTACHMENT_MAX_BYTES ?? 25 * 1024 * 1024);
 const PDF_MAX_PAGES = Number(Bun.env.WIKI_SYNC_PDF_MAX_PAGES ?? 12);
 const PDF_DPI = Number(Bun.env.WIKI_SYNC_PDF_DPI ?? 150);
-const PDF_PAGE_MAX_LONG_EDGE = 1568;
 const DOWNLOAD_CONCURRENCY = 4;
 export const MESSAGE_CONCURRENCY = 4;
 
@@ -27,10 +28,6 @@ const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 
 function isImage(contentType: string | null, name: string): boolean {
   return (!!contentType && contentType.startsWith("image/")) || IMAGE_EXT_RE.test(name);
-}
-
-function isPdf(contentType: string | null, name: string): boolean {
-  return contentType === "application/pdf" || /\.pdf$/i.test(name);
 }
 
 function isTextLike(contentType: string | null, name: string): boolean {
@@ -61,44 +58,22 @@ async function downloadBytes(attachment: FetchedAttachment): Promise<Uint8Array 
     return null;
   }
   try {
-    const res = await fetch(attachment.url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (isPdf(attachment.name, attachment.contentType)) return await fetchPdfBytes(attachment.url, MAX_BYTES, FETCH_TIMEOUT_MS);
+    const { response: res } = await fetchPublicResponse(attachment.url, AbortSignal.timeout(FETCH_TIMEOUT_MS));
     if (!res.ok) {
+      await res.body?.cancel();
       logger.warn({ attachmentId: attachment.id, status: res.status }, "attachment download failed");
       return null;
     }
-    return new Uint8Array(await res.arrayBuffer());
+    return await readLimitedBytes(res, MAX_BYTES);
   } catch (err) {
     logger.warn({ err, attachmentId: attachment.id }, "attachment download timed out or errored");
     return null;
   }
 }
 
-/** Catches sync ENOENT from a missing binary and kills the process on timeout, so a bad PDF can't stall the pool. */
-export async function runSpawn(cmd: string[], timeoutMs = PDF_TIMEOUT_MS): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  try {
-    const proc = Bun.spawn({ cmd, stdout: "pipe", stderr: "pipe", env: childEnv() });
-    let timedOut = false;
-    // SIGKILL, not the default SIGTERM: a poppler process that traps/ignores SIGTERM (or is slow
-    // to handle it during CPU-bound work) would otherwise keep running and `await proc.exited`
-    // would never resolve, hanging one of the few pool workers for the whole sweep -- the timeout
-    // must be able to actually reap the process.
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill("SIGKILL");
-    }, timeoutMs);
-    try {
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      return { ok: exitCode === 0 && !timedOut, stdout, stderr: timedOut ? `${stderr}\n(timed out after ${timeoutMs}ms)` : stderr };
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch (err) {
-    return { ok: false, stdout: "", stderr: String(err) };
-  }
+export function runSpawn(cmd: string[], timeoutMs = PDF_TIMEOUT_MS) {
+  return runPdfSpawn(cmd, timeoutMs);
 }
 
 async function materializeImage(msgDir: string, attachment: FetchedAttachment): Promise<Replacement | null> {
@@ -119,26 +94,6 @@ async function materializeText(msgDir: string, attachment: FetchedAttachment): P
   return { url: resolve(filePath) };
 }
 
-/** Page count and longest page dimension in PDF points (1/72in), parsed from `pdfinfo`. Degrades to nulls (never throws) if the binary is missing, fails, or times out. */
-async function pdfInfo(pdfPath: string): Promise<{ pages: number | null; longEdgePts: number | null }> {
-  const result = await runSpawn(["pdfinfo", pdfPath]);
-  if (!result.ok) return { pages: null, longEdgePts: null };
-
-  const pagesMatch = result.stdout.match(/^Pages:\s*(\d+)/m);
-  const sizeMatch = result.stdout.match(/Page size:\s*([\d.]+)\s*x\s*([\d.]+)/);
-  return {
-    pages: pagesMatch ? Number(pagesMatch[1]) : null,
-    longEdgePts: sizeMatch ? Math.max(Number(sizeMatch[1]), Number(sizeMatch[2])) : null,
-  };
-}
-
-/**
- * Text-extracts first; only rasterizes if the PDF turns out to be scanned/image-only (empty
- * `pdftotext` output). The render DPI is clamped (via `pdfinfo`'s page size) so the long edge
- * never exceeds `PDF_PAGE_MAX_LONG_EDGE` — `-scale-to*` flags were tried but force every page,
- * including ones already under the cap, into an exact target box (both up- and down-scaling),
- * which isn't the "only downscale if it's actually too big" behavior wanted here.
- */
 async function materializePdf(msgDir: string, attachment: FetchedAttachment): Promise<Replacement | null> {
   const bytes = await downloadBytes(attachment);
   if (!bytes) return null;
@@ -147,7 +102,7 @@ async function materializePdf(msgDir: string, attachment: FetchedAttachment): Pr
   const pdfPath = join(msgDir, `${attachment.id}-${safeName(attachment.name)}`);
   await writeFile(pdfPath, bytes);
 
-  const { pages: pageCount, longEdgePts } = await pdfInfo(pdfPath);
+  const { pages: pageCount } = await pdfInfo(pdfPath, PDF_TIMEOUT_MS);
 
   const txtPath = `${pdfPath}.txt`;
   const textResult = await runSpawn(["pdftotext", pdfPath, txtPath]);
@@ -157,7 +112,15 @@ async function materializePdf(msgDir: string, attachment: FetchedAttachment): Pr
       const nonWhitespaceLen = text.replace(/\s+/g, "").length;
       const minChars = pageCount ? Math.max(PDF_MIN_TEXT_CHARS_PER_PAGE * pageCount, PDF_MIN_TEXT_CHARS_FLOOR) : PDF_MIN_TEXT_CHARS_FLOOR;
       if (nonWhitespaceLen > minChars) {
-        return { url: resolve(txtPath) };
+        const counts = await pdfImageCounts(pdfPath, PDF_TIMEOUT_MS);
+        const images: string[] = [];
+        for (const page of [...(counts?.keys() ?? [])].slice(0, PDF_MAX_PAGES)) {
+          const prefix = join(msgDir, `${attachment.id}-pg-${page}`);
+          if (await renderPdfPage(pdfPath, prefix, page, "png", PDF_DPI, PDF_TIMEOUT_MS)) {
+            images.push(resolve(prefix + ".png"));
+          }
+        }
+        return images.length ? { url: resolve(txtPath), extra: ` pages: ${images.join(", ")}` } : { url: resolve(txtPath) };
       }
     } catch (err) {
       logger.debug({ err, attachmentId: attachment.id }, "pdftotext output unreadable, falling back to rasterize");
@@ -166,35 +129,14 @@ async function materializePdf(msgDir: string, attachment: FetchedAttachment): Pr
     logger.debug({ stderr: textResult.stderr, attachmentId: attachment.id }, "pdftotext unavailable or failed, falling back to rasterize");
   }
 
-  let dpi = PDF_DPI;
-  if (longEdgePts && longEdgePts > 0) {
-    const capDpi = Math.floor((PDF_PAGE_MAX_LONG_EDGE * 72) / longEdgePts);
-    if (capDpi > 0 && capDpi < dpi) dpi = capDpi;
+  // A later page can have a different size or CropBox from page one.
+  const pages: string[] = [];
+  const lastPage = Math.min(pageCount ?? PDF_MAX_PAGES, PDF_MAX_PAGES);
+  for (let page = 1; page <= lastPage; page++) {
+    const prefix = join(msgDir, `${attachment.id}-pg-${page}`);
+    if (!await renderPdfPage(pdfPath, prefix, page, "png", PDF_DPI, PDF_TIMEOUT_MS)) break;
+    pages.push(resolve(prefix + ".png"));
   }
-
-  const pagePrefix = join(msgDir, `${attachment.id}-pg`);
-  const rasterResult = await runSpawn([
-    "pdftoppm",
-    "-png",
-    "-r",
-    String(dpi),
-    "-f",
-    "1",
-    "-l",
-    String(PDF_MAX_PAGES),
-    pdfPath,
-    pagePrefix,
-  ]);
-  if (!rasterResult.ok) {
-    logger.warn({ stderr: rasterResult.stderr, attachmentId: attachment.id }, "pdftoppm unavailable or failed, leaving pdf label unchanged");
-    return null;
-  }
-
-  const prefixBase = `${attachment.id}-pg`;
-  const pages = (await readdir(msgDir))
-    .filter((f) => f.startsWith(prefixBase) && f.endsWith(".png"))
-    .sort()
-    .map((f) => resolve(join(msgDir, f)));
 
   if (pages.length === 0) {
     logger.warn({ attachmentId: attachment.id }, "pdftoppm produced no pages, leaving pdf label unchanged");
@@ -205,7 +147,7 @@ async function materializePdf(msgDir: string, attachment: FetchedAttachment): Pr
 
 async function materializeOne(msgDir: string, attachment: FetchedAttachment): Promise<Replacement | null> {
   if (isImage(attachment.contentType, attachment.name)) return materializeImage(msgDir, attachment);
-  if (isPdf(attachment.contentType, attachment.name)) return materializePdf(msgDir, attachment);
+  if (isPdf(attachment.name, attachment.contentType)) return materializePdf(msgDir, attachment);
   if (isTextLike(attachment.contentType, attachment.name)) return materializeText(msgDir, attachment);
   return null;
 }

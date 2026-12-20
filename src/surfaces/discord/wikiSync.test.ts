@@ -91,3 +91,25 @@ describe("makeDiscordWikiSyncContext", () => {
     }
   });
 });
+
+test("wiki attachment refreshes require the source guild, reject DMs and bypass the cache", async () => {
+  const calls: unknown[] = [];
+  const channel = {
+    guildId: "other", isDMBased: () => false, isTextBased: () => true,
+    messages: { fetch: async (options: unknown) => {
+      calls.push(options);
+      return { messageSnapshots: new Map(), attachments: new Map(), components: [] };
+    } },
+  };
+  const client = { channels: { fetch: async () => channel } } as unknown as Client;
+  const ctx = createDiscordWikiSyncContext(client, { surface: "discord", spaceId: "g1" });
+  const message = msg({ content: "[file: test.pdf](https://cdn.discordapp.com/attachments/1/2/test.pdf)" });
+  await ctx.attachments.attachmentsFor(message);
+  channel.guildId = "g1";
+  channel.isDMBased = () => true;
+  await ctx.attachments.attachmentsFor(message);
+  expect(calls).toEqual([]);
+  channel.isDMBased = () => false;
+  await ctx.attachments.attachmentsFor(message);
+  expect(calls).toEqual([{ message: "42", force: true }]);
+});

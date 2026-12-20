@@ -3,6 +3,7 @@
 // concrete impl is built by the Discord surface, not here").
 import type { ToolEntry } from "../../contracts.ts";
 import "../hosts.ts";
+import { isDiscordCdnUrl, isImageUrl, isPdf, isVisionImageType } from "../../../utils/attachmentUrls.ts";
 import "../pendingSink.ts";
 import { formatMessageRows, collectKnownUsersFromRows } from "../format.ts";
 import { parseSeverity } from "../../../modules/moderation/enforcementGuard.ts";
@@ -408,16 +409,8 @@ export const sendAlertMessageEntry: ToolEntry<"discord"> = {
   },
 };
 
-const DISCORD_CDN_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const MAX_INSPECT_IMAGES = 6;
 const IMAGE_FETCH_TIMEOUT_MS = 10_000;
-
-function isDiscordCdnUrl(url: string): boolean {
-  try {
-    return DISCORD_CDN_HOSTS.has(new URL(url).hostname);
-  } catch {
-    return false;
-  }
-}
 
 /** The signature query params change on every refresh, but the path identifies the attachment —
  *  dedup keys on this so a stale URL and its freshly-fetched twin collapse into one candidate. */
@@ -429,14 +422,22 @@ function urlPath(url: string): string {
   }
 }
 
-async function isUsableImageUrl(url: string): Promise<boolean> {
-  if (!isDiscordCdnUrl(url)) return true;
+async function classifyImageUrl(url: string): Promise<"live" | "pdf" | "nonImage" | "unsupported" | "dead"> {
+  if (!isDiscordCdnUrl(url)) return "dead";
+  const path = new URL(url).pathname;
+  if (isPdf(path)) return "pdf";
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS), redirect: "error" });
     await res.body?.cancel();
-    return res.ok;
+    if (!res.ok) return "dead";
+    const type = res.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (isPdf(path, type)) return "pdf";
+    if (Number(res.headers.get("content-length")) > 20 * 1024 * 1024) return "nonImage";
+    if (type && isVisionImageType(type)) return "live";
+    if (type?.startsWith("image/")) return "unsupported";
+    return type === "application/octet-stream" && isImageUrl(path) ? "live" : "nonImage";
   } catch {
-    return false;
+    return "dead";
   }
 }
 
@@ -471,10 +472,12 @@ export const inspectImageEntry: ToolEntry<"discord"> = {
       return { content: "inspect_image requires image_urls, messages, or both." };
     }
 
+    const pdfs: string[] = [];
+    const unsupported = new Set<string>();
     const candidates: { url: string; source?: { channelId: string; messageId: string } }[] = [];
     if (imageUrls && imageUrls.length > 0) {
       const invalid = imageUrls.filter((u) => !isDiscordCdnUrl(u));
-      if (invalid.length > 0) return { content: `image_urls must be discordapp.com or discordapp.net CDN URLs. Rejected: ${invalid.join(", ")}` };
+      if (invalid.length > 0) return { content: `image_urls must be HTTPS discordapp.com or discordapp.net CDN URLs. Rejected: ${invalid.join(", ")}` };
       candidates.push(...imageUrls.map((url) => ({ url })));
     }
 
@@ -483,6 +486,17 @@ export const inspectImageEntry: ToolEntry<"discord"> = {
         const source = { channelId: m.channel_id, messageId: m.message_id };
         const urls = await ctx.discord.fetchMessageImageUrls(source);
         if ("error" in urls) return { content: urls.error };
+        if (ctx.discord.fetchMessageAttachments) {
+          const files = await ctx.discord.fetchMessageAttachments(source);
+          if ("error" in files) {
+            if (!urls.length) return { content: files.error };
+          } else {
+            for (const f of files) {
+              if (isPdf(f.name, f.contentType)) pdfs.push(`${f.name} (channel_id: ${m.channel_id}, message_id: ${m.message_id})`);
+              else if (f.contentType?.toLowerCase().startsWith("image/") && !isVisionImageType(f.contentType)) unsupported.add(f.url);
+            }
+          }
+        }
         candidates.push(...urls.map((url) => ({ url, source })));
       }
     }
@@ -494,14 +508,24 @@ export const inspectImageEntry: ToolEntry<"discord"> = {
       if (!existing || (!existing.source && c.source)) unique.set(key, c);
     }
 
-    const checked = await Promise.all([...unique.values()].map(async (c) => ({ ...c, ok: await isUsableImageUrl(c.url) })));
-    const live = checked.filter((c) => c.ok).map((c) => c.url);
-    const dead = checked.filter((c) => !c.ok).map((c) => c.url);
+    const checked = await Promise.all([...unique.values()].map(async ({ url }) => ({ url, kind: await classifyImageUrl(url) })));
+    const live = checked.filter(c => c.kind === "live").map(c => c.url);
+    const dead = checked.filter(c => c.kind === "dead").map(c => c.url);
+    const nonImages = checked.filter(c => c.kind === "nonImage").map(c => c.url);
+    pdfs.push(...checked.filter(c => c.kind === "pdf").map(c => c.url));
 
+    for (const c of checked) if (c.kind === "unsupported") unsupported.add(c.url);
     const lines: string[] = [];
+    if (pdfs.length) lines.push(`PDFs: ${pdfs.join(", ")}.` +
+      (ctx.autoMod ? "" : " Use read_pdf for text and render_pages to view embedded screenshots or pages."));
+    if (unsupported.size) lines.push(`Unsupported image format. Use PNG, JPEG, GIF or WebP: ${[...unsupported].join(", ")}`);
+    if (nonImages.length) lines.push(`Skipped non-image files or images over 20 MB: ${nonImages.join(", ")}`);
     if (live.length > 0 && ctx.images) {
-      ctx.images.push(live);
-      lines.push(`${live.length} image(s) attached directly below this tool result — read them from there. Do not call inspect_image again for them.`);
+      const attached = live.slice(0, MAX_INSPECT_IMAGES);
+      const omitted = live.slice(MAX_INSPECT_IMAGES);
+      ctx.images.push(attached);
+      lines.push(`${attached.length} image(s) attached for inspection.`);
+      if (omitted.length) lines.push(`${omitted.length} image(s) omitted. Call inspect_image separately with these image_urls: ${omitted.join(", ")}`);
     } else if (live.length > 0) {
       lines.push("inspect_image is unavailable in this context.");
     }

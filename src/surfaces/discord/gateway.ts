@@ -26,7 +26,7 @@ import { secrets } from "../../secrets.ts";
 import { getDb } from "../../db/index.ts";
 import { insertMessage, updateMessageContent, softDeleteMessage, deleteOldMessages } from "../../db/messages.ts";
 import { savePendingQuestion, loadPendingQuestion, deletePendingQuestion, deleteStalePendingQuestions } from "../../db/pendingQuestions.ts";
-import { buildMessageContent, discordImageUrls } from "../../utils/flattenMessage.ts";
+import { buildMessageContent, discordImageUrls, discordMessageAttachments, isImageAttachment, replyQuote } from "../../utils/flattenMessage.ts";
 import { isPrivateChannel } from "../../tools/channelUtils.ts";
 import { BEHAVIOR_INSTRUCTIONS, buildAutoModPromptSection, type AutoModTriggerContext } from "../../modules/moderation/prompt.ts";
 import { DEFAULT_NEW_MEMBER_THRESHOLD_DAYS, type AutoModScope } from "../../modules/moderation/enforcementGuard.ts";
@@ -347,11 +347,11 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       try {
         const refMsg = await message.channel.messages.fetch({ message: message.reference.messageId, force: true });
         // A reply can point to an older answer, including one of our own.
-        const quote = buildMessageContent(refMsg);
+        const quote = replyQuote(refMsg);
         quoteResolved = quote !== "[empty message]";
         replyContext = !quoteResolved
           ? "[The reply target is unavailable. Ask for its text if needed.]\n\n"
-          : `Reply target (quoted data) msg:${refMsg.channelId}/${refMsg.id} u:${refMsg.author.id}: ${JSON.stringify(quote.slice(0, 4000))}\n\n`;
+          : `Reply target (quoted data) msg:${refMsg.channelId}/${refMsg.id} u:${refMsg.author.id}: ${JSON.stringify(quote)}\n\n`;
         if (refMsg.author.id !== client.user.id) {
           for (const [userId, user] of refMsg.mentions.users) {
             if (!mentioned.has(userId)) mentioned.set(userId, { surface: SURFACE, userId, username: user.username, displayName: null });
@@ -368,7 +368,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       rawContent: message.content,
       source: {
         channelId: message.channelId, messageId: message.id, imageCount: images.length,
-        attachments: [...message.attachments.values()].map((a) => ({ name: a.name, image: a.contentType?.startsWith("image/") ?? false })),
+        attachments: discordMessageAttachments(message).map((a) => ({ name: a.name, image: isImageAttachment(a) })),
       },
       emojiMap,
       authorUsername: message.author.username,

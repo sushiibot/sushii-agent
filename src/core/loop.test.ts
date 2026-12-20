@@ -1132,3 +1132,143 @@ describe("createAgentCore — appendSystemNote", () => {
     expect(store.data.messages).toHaveLength(0);
   });
 });
+
+describe("labeled ephemeral images", () => {
+  function step(call: number, toolName?: string, input = {}) {
+    const toolCalls = toolName ? [{ toolCallId: String(call), toolName, input }] : [];
+    return {
+      text: toolName ? "" : "done", toolCalls, finishReason: toolName ? "tool-calls" : "stop",
+      usage: { inputTokens: 1, outputTokens: 1 },
+      response: { messages: [{ role: "assistant", content: toolName ? [{ type: "tool-call", ...toolCalls[0] }] : "done" }] },
+    };
+  }
+
+  test("three trigger screenshots survive four tool pages with one ephemeral omission notice", async () => {
+    const tool: ToolEntry = {
+      name: "read_pdf", requiresHosts: [],
+      definition: { name: "read_pdf", description: "read", parameters: {} },
+      async execute(_, ctx) {
+        ctx.images?.push([1, 2, 3, 4].map(i => ({ url: `page-url-${i}`, label: `PDF page ${i}` })));
+        return { content: "rendered" };
+      },
+    };
+    const { deps, store } = coreDeps({ tools: { resolve: () => [tool] } });
+    let prompt = "";
+    respond = async (call, params) => {
+      prompt = JSON.stringify(params.messages);
+      return step(call, call === 1 ? "read_pdf" : undefined);
+    };
+    const attachments = [1, 2, 3].map(i => ({ kind: "image" as const, url: `screenshot-${i}` }));
+    await createAgentCore(deps).handleInbound({ ...inbound("u1"), attachments }, fakeSession());
+    expect(prompt.match(/"type":"image"/g)).toHaveLength(6);
+    for (const { url } of attachments) expect(prompt).toContain(url);
+    expect(prompt).not.toContain("page-url-1");
+    expect(prompt).not.toContain("PDF page 1");
+    for (const i of [2, 3, 4]) expect(prompt).toContain(`"text":"PDF page ${i}"},{"type":"image","image":"page-url-${i}"`);
+    expect(prompt.match(/1 older image was omitted for space/g)).toHaveLength(1);
+    expect(JSON.stringify(store.data)).not.toMatch(/omitted for space|screenshot-|page-url-|PDF page/);
+  });
+
+  test("oversized trigger batches keep the last six and report the exact omission", async () => {
+    const { deps } = coreDeps();
+    let prompt = "";
+    respond = async (call, params) => {
+      prompt = JSON.stringify(params.messages);
+      return step(call);
+    };
+    const attachments = Array.from({ length: 8 }, (_, i) => ({ kind: "image" as const, url: `trigger-${i}` }));
+    await createAgentCore(deps).handleInbound({ ...inbound("u1"), attachments }, fakeSession());
+    expect(prompt.match(/"type":"image"/g)).toHaveLength(6);
+    expect(prompt).not.toContain("trigger-1");
+    expect(prompt).toContain("trigger-7");
+    expect(prompt).toContain("2 older images were omitted for space");
+  });
+
+  test("auto-mod reaches the executing tool context", async () => {
+    let mode: boolean | undefined;
+    const tool: ToolEntry = {
+      name: "fetch_url_content", requiresHosts: [],
+      definition: { name: "fetch_url_content", description: "fetch", parameters: {} },
+      async execute(_, ctx) {
+        mode = ctx.autoMod;
+        return { content: "done" };
+      },
+    };
+    const { deps } = coreDeps({ tools: { resolve: () => [tool] } });
+    respond = async call => step(call, call === 1 ? tool.name : undefined);
+    await createAgentCore(deps).handleInbound({
+      ...inbound("u1"),
+      platform: { surface: "discord", autoModTrigger: { ruleName: "r", keyword: "k", channelId: "c", content: "test" } },
+    }, fakeSession());
+    expect(mode).toBe(true);
+  });
+
+  test("old batches are evicted, failed images leave no captions, and nothing persists", async () => {
+    let batch = 0;
+    const tool: ToolEntry = {
+      name: "inspect_image", requiresHosts: [],
+      definition: { name: "inspect_image", description: "inspect", parameters: {} },
+      async execute(_, ctx) {
+        batch++;
+        ctx.images?.push(Array.from({ length: 3 }, (_, i) => ({ url: `image-${batch}-${i}`, label: `caption-${batch}-${i}` })));
+        return { content: "attached" };
+      },
+    };
+    const { deps, store } = coreDeps({ tools: { resolve: () => [tool] } });
+    const attempts: string[] = [];
+    respond = async (call, params) => {
+      attempts.push(JSON.stringify(params.messages));
+      if (call <= 3) return step(call, "inspect_image");
+      if (call <= 6) throw Object.assign(Error("failed"), { name: "AI_DownloadError", url: `image-3-${call - 4}` });
+      return step(call);
+    };
+    const result = await createAgentCore(deps).handleInbound(inbound("u1", "inspect"), fakeSession());
+    expect(result.status).toBe("completed");
+    expect(attempts).toHaveLength(7);
+    expect(attempts[3].match(/"type":"image"/g)).toHaveLength(6);
+    expect(attempts[3]).not.toContain("caption-1-");
+    expect(attempts[3]).toContain('"text":"caption-3-0"},{"type":"image","image":"image-3-0"');
+    expect(attempts[4]).not.toContain("caption-3-0");
+    expect(attempts[4]).toContain("caption-3-1");
+    expect(attempts[6]).not.toContain("caption-3-");
+    expect(attempts[6]).toContain("caption-2-");
+    expect(JSON.stringify(store.data)).not.toContain("caption-");
+  });
+
+  test("vision rejection clears labeled pages but read_pdf continues with text", async () => {
+    const { hasPoppler, syntheticPdf } = await import("../utils/__fixtures__/pdf.ts");
+    if (!hasPoppler) return;
+    const { readPdfEntry } = await import("./tools/portable/pdfTool.ts");
+    const { inspectImageEntry } = await import("./tools/discord/tools.ts");
+    const pdf = syntheticPdf([{ lines: ["The first page"] }, { lines: ["Second page after vision failed"] }]);
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(new Uint8Array(pdf))) as unknown as typeof fetch;
+    try {
+      const { deps, store } = coreDeps({ tools: { resolve: () => [readPdfEntry, inspectImageEntry] } });
+      const attempts: string[] = [];
+      let remaining: string[] = [];
+      respond = async (call, params) => {
+        attempts.push(JSON.stringify(params.messages));
+        if (call === 2) throw Object.assign(Error("vision unavailable"), { name: "AI_APICallError", statusCode: 400 });
+        if (call === 3) remaining = Object.keys(params.tools ?? {});
+        if (call > 3) return step(call);
+        const page = call === 1 ? 1 : 2;
+        return step(call, "read_pdf", {
+          url: "https://cdn.discordapp.com/synthetic/loop.pdf", start_page: page, end_page: page, render_pages: [page],
+        });
+      };
+      const result = await createAgentCore(deps).handleInbound(inbound("u1", "read"), fakeSession());
+      expect(result.status).toBe("completed");
+      expect(attempts[1]).toContain("PDF page 1");
+      expect(attempts[1]).toContain("data:image/png");
+      expect(attempts[2]).not.toContain("PDF page 1");
+      expect(remaining).toEqual(["read_pdf"]);
+      expect(attempts[3]).toContain("Second page after vision failed");
+      expect(attempts[3]).toContain("Visual page rendering is unavailable");
+      expect(attempts[3]).not.toContain("data:image");
+      expect(JSON.stringify(store.data)).not.toContain("data:image");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});

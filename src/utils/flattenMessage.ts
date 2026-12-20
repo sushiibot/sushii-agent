@@ -1,4 +1,4 @@
-import { ComponentType, type Message, type MessageSnapshot } from "discord.js";
+import { ComponentType, type Message } from "discord.js";
 import type {
   ContainerComponent,
   FileComponent,
@@ -8,14 +8,55 @@ import type {
   ThumbnailComponent,
 } from "discord.js";
 
+import type { DiscordAttachmentInfo } from "../core/tools/hosts.ts";
+import { isDiscordCdnUrl, isImageUrl, isVisionImageType } from "./attachmentUrls.ts";
+
 type AnyComponent = Message["components"][number];
 
-const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp"];
+export function isImageAttachment(a: Pick<DiscordAttachmentInfo, "name" | "contentType">): boolean {
+  return a.contentType ? isVisionImageType(a.contentType) : isImageUrl(a.name);
+}
 
-function isImageUrl(url: string): boolean {
-  const filename = url.split("/").pop()?.split("?")[0] ?? "";
-  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-  return IMAGE_EXTS.includes(ext);
+export function discordMessageAttachments(message: Message): DiscordAttachmentInfo[] {
+  const files = new Map<string, DiscordAttachmentInfo>();
+  function add(file: DiscordAttachmentInfo) {
+    if (!isDiscordCdnUrl(file.url)) return;
+    const key = new URL(file.url).pathname;
+    if (!files.has(key)) files.set(key, file);
+  }
+  function collect(components: readonly AnyComponent[]) {
+    for (const component of components) {
+      if (component.type === ComponentType.Container || component.type === ComponentType.Section) {
+        collect(component.components as AnyComponent[]);
+      } else if (component.type === ComponentType.File) {
+        const { file, data } = component;
+        if (!isDiscordCdnUrl(file.url)) continue;
+        const parts = new URL(file.url).pathname.split("/");
+        add({
+          id: file.data?.attachment_id ?? parts.at(-2) ?? "",
+          url: file.url, name: data?.name ?? parts.at(-1) ?? "file",
+          contentType: file.data?.content_type ?? null, size: data?.size ?? 0,
+        });
+      }
+    }
+  }
+  for (const item of [message, ...message.messageSnapshots.values()]) {
+    for (const { id, name, url, contentType, size } of item.attachments.values()) {
+      add({ id, name, url, contentType: contentType ?? null, size });
+    }
+    collect(item.components as AnyComponent[]);
+  }
+  return [...files.values()];
+}
+
+export function replyQuote(message: Message): string {
+  const quote = buildMessageContent(message);
+  if (quote.length <= 4000) return quote;
+  // Keep filenames and the message anchor so a tool can refresh even an expired URL.
+  const labels = discordMessageAttachments(message).slice(0, 10)
+    .map(a => `[${isImageAttachment(a) ? "image" : "file"}: ${a.name.slice(0, 256)}]`).join(" ");
+  const suffix = labels ? "… " + labels : "…";
+  return quote.slice(0, 4000 - suffix.length) + suffix;
 }
 
 function mediaLabel(url: string): string {
@@ -150,20 +191,16 @@ export function buildMessageContent(message: Message): string {
 export function discordImageUrls(message: Message): string[] {
   const urls = new Set<string>();
   function add(value: string | null | undefined) {
-    if (!value) return;
-    try {
-      const url = new URL(value);
-      if (url.protocol === "https:" && ["cdn.discordapp.com", "media.discordapp.net", "images-ext-1.discordapp.net", "images-ext-2.discordapp.net"].includes(url.host)) urls.add(value);
-    } catch { /* A malformed embed must not break the entire turn. */ }
+    if (value && isDiscordCdnUrl(value)) urls.add(value);
   }
   for (const item of [message, ...message.messageSnapshots.values()]) {
     for (const a of item.attachments.values()) {
-      if (a.contentType?.startsWith("image/") || (!a.contentType && isImageUrl(a.name))) add(a.url);
+      if (isImageAttachment(a)) add(a.url);
     }
     for (const embed of item.embeds) {
       for (const image of [embed.image, embed.thumbnail]) add(image?.proxyURL ?? image?.url);
     }
     for (const url of collectComponentImageUrls(item.components as AnyComponent[])) add(url);
   }
-  return [...urls].slice(0, 6);
+  return [...urls];
 }

@@ -88,6 +88,12 @@ describe("CoreToolRegistry", () => {
     expect(names).toContain("get_guild_info");
   });
 
+  test("read_pdf needs neither Exa nor Discord and stays outside autonomous moderation", () => {
+    const tools = registry({ ...AVAILABLE, exa: false });
+    expect(tools.resolve(fakeSession({}), SPACE).map(e => e.name)).toContain("read_pdf");
+    expect(tools.resolve(fakeSession({}), { ...SPACE, autoMod: true }).map(e => e.name)).not.toContain("read_pdf");
+  });
+
   test("web_search/fetch_url_content hidden when no Exa key is configured", () => {
     const names = registry({ ...AVAILABLE, exa: false }).resolve(fakeSession({}), SPACE).map((e) => e.name);
 

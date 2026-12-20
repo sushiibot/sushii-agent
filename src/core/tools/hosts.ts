@@ -136,6 +136,14 @@ export interface DiscordAutoModAnchor {
   triggerMessageId?: string;
 }
 
+export interface DiscordAttachmentInfo {
+  id: string;
+  name: string;
+  url: string;
+  contentType: string | null;
+  size: number;
+}
+
 export interface DiscordImageSource {
   channelId: string;
   messageId: string;
@@ -369,6 +377,7 @@ declare module "../contracts.ts" {
     }): Promise<DiscordSendAlertResult | { error: string }>;
 
     /** Re-fetches the message live (bypassing cache) and returns its current image attachment/component URLs. */
+    fetchMessageAttachments?(source: DiscordImageSource): Promise<DiscordAttachmentInfo[] | { error: string }>;
     fetchMessageImageUrls(source: DiscordImageSource): Promise<string[] | { error: string }>;
   }
 

@@ -36,7 +36,7 @@ import {
   type ToolHosts,
   type TurnUsage,
 } from "./contracts.ts";
-import type { ImageSink, KnownUsersSink, PendingInteractionSink } from "./tools/pendingSink.ts";
+import type { ImageAttachmentInput, ImageSink, KnownUsersSink, PendingInteractionSink } from "./tools/pendingSink.ts";
 import "./tools/pendingSink.ts";
 import { requestHistory, boundedToolOutput } from "./compaction/requestHistory.ts";
 import { buildUserNote } from "./prompt.ts";
@@ -55,21 +55,7 @@ const DEFAULT_CONTEXT_RATIO = 0.85;
 const MAX_PARALLEL_TOOLS = 4;
 const MODEL_TIMEOUT_MS = 120_000;
 
-/** Drops the image part matching `url`, and the containing message if that empties it. Ported
- *  from src/agent/loop.ts — an injected image URL can expire between iterations, and the part
- *  stays in `messages` otherwise, so the provider re-downloads it every step. */
-function removeImagePart(messages: ModelMessage[], url: string): boolean {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role !== "user" || !Array.isArray(msg.content)) continue;
-    const kept = msg.content.filter((part) => !(part.type === "image" && String(part.image) === url));
-    if (kept.length === msg.content.length) continue;
-    if (kept.length === 0) messages.splice(i, 1);
-    else msg.content = kept;
-    return true;
-  }
-  return false;
-}
+const MAX_ACTIVE_EPHEMERAL_IMAGES = 6;
 
 export interface LoopDeps {
   model: LanguageModelProvider;
@@ -183,10 +169,65 @@ export async function runLoop(
     ephemeral.add(msg);
   };
   let visionRejected = false;
-  const attachTriggerImages = (urls?: string[]) => {
-    if (!visionRejected && urls?.length) pushEphemeral({ role: "user", content: urls.map((image) => ({ type: "image" as const, image })) });
+  const dropEphemeral = (message: ModelMessage) => {
+    ephemeral.delete(message);
+    messages.splice(messages.indexOf(message), 1);
   };
-  attachTriggerImages(ctx.triggerImages);
+  const removeImagePart = (url: string) => {
+    for (const msg of ephemeral) {
+      if (msg.role !== "user" || !Array.isArray(msg.content)) continue;
+      const parts = msg.content;
+      const matches = (index: number) => {
+        const part = parts[index];
+        return part?.type === "image" && String(part.image) === url;
+      };
+      // A label always immediately precedes its image.
+      const kept = parts.filter((part, i) => !matches(i) && !(part.type === "text" && matches(i + 1)));
+      if (kept.length === parts.length) continue;
+      if (kept.some(p => p.type === "image")) msg.content = kept;
+      else dropEphemeral(msg);
+      return true;
+    }
+    return false;
+  };
+  const triggerImageMessages = new WeakSet<ModelMessage>();
+  const attachImages = (items: ImageAttachmentInput[] | undefined, source: "trigger" | "tool", alreadyOmitted = 0) => {
+    if (visionRejected || !items?.length) return;
+    const content: ({ type: "text"; text: string } | { type: "image"; image: string })[] = [];
+    for (const item of items) {
+      if (typeof item !== "string" && item.label) content.push({ type: "text", text: item.label });
+      content.push({ type: "image", image: typeof item === "string" ? item : item.url });
+    }
+    const message: ModelMessage = { role: "user", content };
+    pushEphemeral(message);
+    if (source === "trigger") triggerImageMessages.add(message);
+
+    // Reserve space for trigger screenshots first, newest first within each group.
+    const active = [...ephemeral].reverse().filter(m => m.role === "user");
+    active.sort((a, b) => Number(triggerImageMessages.has(b)) - Number(triggerImageMessages.has(a)));
+    let remaining = MAX_ACTIVE_EPHEMERAL_IMAGES;
+    let omitted = alreadyOmitted;
+    for (const msg of active) {
+      if (!Array.isArray(msg.content)) continue;
+      const count = msg.content.filter(part => part.type === "image").length;
+      let excess = count - remaining;
+      remaining = Math.max(0, remaining - count);
+      if (excess <= 0) continue;
+      omitted += excess;
+      // Slicing through the image also removes its immediately preceding caption.
+      let cut = 0;
+      while (excess > 0 && cut < msg.content.length) {
+        if (msg.content[cut++].type === "image") excess--;
+      }
+      if (cut === msg.content.length) dropEphemeral(msg);
+      else msg.content = msg.content.slice(cut);
+    }
+    if (omitted) pushEphemeral({
+      role: "system",
+      content: `${omitted} older image${omitted === 1 ? " was" : "s were"} omitted for space. Only use images still present.`,
+    });
+  };
+  attachImages(ctx.triggerImages, "trigger");
   const historyOut = () => messages.filter((m) => !ephemeral.has(m));
   const accumulateUsage = (u: Awaited<ReturnType<typeof generateText>>["usage"] | undefined) => {
     if (!u) return;
@@ -210,8 +251,15 @@ export async function runLoop(
   // Shared sinks for the whole turn (contracts.ts §7 augmentation, pendingSink.ts). `pending`
   // itself is captured per-call below so a batch-level pause can be traced back to the one tool
   // call that requested it — everything else is pooled across the batch.
-  const imageUrls: string[] = [];
-  const imagesSink: ImageSink = { push: (urls) => imageUrls.push(...urls) };
+  const images: ImageAttachmentInput[] = [];
+  let omittedToolImages = 0;
+  const imagesSink: ImageSink = {
+    push(items) {
+      omittedToolImages += Math.max(0, images.length + items.length - MAX_ACTIVE_EPHEMERAL_IMAGES);
+      images.push(...items.slice(-MAX_ACTIVE_EPHEMERAL_IMAGES));
+      if (images.length > MAX_ACTIVE_EPHEMERAL_IMAGES) images.splice(0, images.length - MAX_ACTIVE_EPHEMERAL_IMAGES);
+    },
+  };
   let resetRequested = false;
   const cancelledResult = (): LoopResult => ({
     reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: true },
@@ -235,6 +283,7 @@ export async function runLoop(
   const dispatchTools = async (
     toolCalls: Call[],
   ): Promise<{ toolMessage: ModelMessage; pending?: PendingInteraction }> => {
+    const outputBudget = Math.max(512, Math.min(32000, Math.floor(budget / 3 / toolCalls.length)));
     const paused: { call: Call; pending: PendingInteraction }[] = [];
 
     const runOne = async (call: Call): Promise<{ call: Call; value: string }> => {
@@ -273,7 +322,7 @@ export async function runLoop(
         try {
           const toolCtx = {
             ...ctx.toolContextBase, owner, turnId: turnBase, abortSignal: ctx.abortSignal,
-            pending: pendingSink, images: imagesSink, knownUsers: knownUsersSink, reset: resetSink,
+            outputBudget, pending: pendingSink, images: visionRejected ? undefined : imagesSink, knownUsers: knownUsersSink, reset: resetSink,
           } as ToolContext & Required<ToolHosts>;
           const result = await entry.execute(input, toolCtx);
           if (callPending) {
@@ -307,7 +356,6 @@ export async function runLoop(
       }
     }
 
-    const outputBudget = Math.max(512, Math.min(32000, Math.floor(budget / 3 / toolCalls.length)));
     const parts: { type: "tool-result"; toolCallId: string; toolName: string; output: { type: "text"; value: string } }[] = toolCalls.map((call) => ({
       type: "tool-result",
       toolCallId: call.toolCallId,
@@ -342,7 +390,7 @@ export async function runLoop(
         ctx.knownUsers.set(queued.author.userId, queued.author);
       }
       messages.push({ role: "user", content: stampUserText(queued.text, queued.sentAt ?? new Date(), lastUserStamp(messages)) });
-      attachTriggerImages(queued.images);
+      attachImages(queued.images, "trigger");
     }
 
     return batch.length > 0;
@@ -360,7 +408,7 @@ export async function runLoop(
         if (!(err instanceof Error)) throw err;
         const failure = err as Error & { url?: string; statusCode?: number; responseBody?: string };
         if (err.name === "AI_DownloadError") {
-          if (!failure.url || !removeImagePart(messages, failure.url)) throw err;
+          if (!failure.url || !removeImagePart(failure.url)) throw err;
           pushEphemeral({ role: "system", content: "An image download failed. Use the remaining evidence and disclose the limitation if relevant." });
           continue;
         }
@@ -368,10 +416,9 @@ export async function runLoop(
         // Never copy the provider body into the conversation or logs.
         if (err.name !== "AI_APICallError" || ![400, 404, 422].includes(failure.statusCode ?? 0) ||
             !/image|vision|multimodal/i.test(err.message + " " + (failure.responseBody ?? ""))) throw err;
-        const urls = messages.flatMap((m) => ephemeral.has(m) && m.role === "user" && Array.isArray(m.content)
-          ? m.content.flatMap((p) => p.type === "image" ? [String(p.image)] : []) : []);
-        if (!urls.length) throw err;
-        for (const url of urls) removeImagePart(messages, url);
+        const active = [...ephemeral].filter(m => m.role === "user" && Array.isArray(m.content));
+        if (!active.length) throw err;
+        for (const msg of active) dropEphemeral(msg);
         visionRejected = true;
         toolByName.delete("inspect_image");
         if (aiTools) delete aiTools.inspect_image;
@@ -507,11 +554,8 @@ export async function runLoop(
       };
     }
 
-    if (imageUrls.length > 0) {
-      // Ephemeral: the signed CDN URLs are dead by the next turn, so persisting them would
-      // re-download a broken link on every future generate. The model's own text is the record.
-      pushEphemeral({ role: "user", content: imageUrls.splice(0).map((url) => ({ type: "image" as const, image: url })) });
-    }
+    attachImages(images.splice(0), "tool", omittedToolImages);
+    omittedToolImages = 0;
 
     if (novelUsers.length > 0) {
       messages.push({ role: "system", content: buildUserNote(novelUsers.splice(0)) });

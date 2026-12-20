@@ -1,7 +1,8 @@
 import { expect, mock, test } from "bun:test";
 import type { Client, Message } from "discord.js";
 import { DiscordHost } from "./discordHost.ts";
-import { discordImageUrls } from "../../../utils/flattenMessage.ts";
+import { ComponentType } from "discord.js";
+import { discordImageUrls, discordMessageAttachments, isImageAttachment, replyQuote } from "../../../utils/flattenMessage.ts";
 
 function fakeHost(guildId: string, dm = false) {
   const fetch = mock(async (_options: { message: string; force: boolean }) => ({
@@ -40,4 +41,47 @@ test("forwarded images and proxied embeds are deduplicated and external URLs exc
   const forward = { ...item, attachments: new Map([["a", { name: "a.jpg", url: "https://cdn.discordapp.com/a.jpg" }]]) };
   expect(discordImageUrls({ ...item, messageSnapshots: new Map([["s", forward]]) } as unknown as Message))
     .toEqual([image, "https://cdn.discordapp.com/a.jpg"]);
+});
+
+test("live attachment fetches enforce guild isolation and force REST", async () => {
+  for (const { host, fetch } of [fakeHost("other"), fakeHost("guild", true)]) {
+    expect(await host.fetchMessageAttachments(source)).toHaveProperty("error");
+    expect(fetch).not.toHaveBeenCalled();
+  }
+  const { host, fetch } = fakeHost("guild");
+  expect(await host.fetchMessageAttachments(source)).toEqual([expect.objectContaining({ name: "photo.png" })]);
+  expect(fetch.mock.calls).toEqual([[{ message: "m", force: true }]]);
+});
+
+test("long reply quotes retain null-MIME images, forwarded files and nested file components", () => {
+  const base = "https://cdn.discordapp.com/synthetic/";
+  const image = { name: "photo.png", contentType: null, url: base + "photo.png" };
+  const pdf = { name: "paper.pdf", url: base + "paper.pdf" };
+  const item = { embeds: [], stickers: new Map(), components: [], attachments: new Map([["a", image]]) };
+  const message = {
+    ...item, content: "x".repeat(5000),
+    messageSnapshots: new Map([["s", {
+      ...item, attachments: new Map([["b", pdf]]),
+      components: [{ type: ComponentType.Container, components: [
+        { type: ComponentType.File, file: { url: pdf.url + "?new=1" } },
+        { type: ComponentType.File, file: { url: base + "extra.pdf" } },
+      ] }],
+    }]]),
+  } as unknown as Message;
+  expect(isImageAttachment(image)).toBe(true);
+  expect(discordMessageAttachments(message).map(a => a.name)).toEqual(["photo.png", "paper.pdf", "extra.pdf"]);
+  const quote = replyQuote(message);
+  expect(quote.length).toBeLessThanOrEqual(4000);
+  expect(quote).toContain("[image: photo.png]");
+  expect(quote).toContain("[file: paper.pdf]");
+  expect(quote).toContain("[file: extra.pdf]");
+});
+
+test("Discord forwards all eligible image URLs so the caller can report omissions", () => {
+  const files = Array.from({ length: 9 }, (_, i) => ({
+    name: `${i}.png`, url: `https://cdn.discordapp.com/${i}.png`,
+    contentType: i === 8 ? "image/svg+xml" : "image/png; charset=binary",
+  }));
+  const message = { attachments: files, components: [], embeds: [], messageSnapshots: new Map() };
+  expect(discordImageUrls(message as unknown as Message)).toEqual(files.slice(0, 8).map(f => f.url));
 });

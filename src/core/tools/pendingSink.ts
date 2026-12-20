@@ -11,8 +11,9 @@ export interface PendingInteractionSink {
 
 /** Same problem for inspect_image: live image URLs need to reach the next model turn as
  *  attachments, not as text content. */
+export type ImageAttachmentInput = string | { url: string; label?: string };
 export interface ImageSink {
-  push(urls: string[]): void;
+  push(items: ImageAttachmentInput[]): void;
 }
 
 /** Ports extractUsers (old moderation/executor.ts) — tools that surface author identities
@@ -27,6 +28,9 @@ export interface KnownUsersSink {
 // know these exist.
 declare module "../contracts.ts" {
   interface ToolContext {
+    autoMod?: boolean;
+    /** Per-call character limit, so paginated tools can stop at an accurate continuation. */
+    outputBudget?: number;
     pending?: PendingInteractionSink;
     images?: ImageSink;
     knownUsers?: KnownUsersSink;

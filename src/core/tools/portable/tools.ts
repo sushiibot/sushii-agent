@@ -1,5 +1,5 @@
 // Tools that need no host: memory + update_server_context work purely off ctx.memory
-// (SpaceMemoryStore, contracts.ts §8), web_search/fetch_url_content hit Exa directly (no
+// (SpaceMemoryStore, contracts.ts §8), web search uses Exa and PDF extraction runs locally (no
 // discord.js), and ask_question only needs ctx.pending + ctx.owner.
 import type { ToolEntry } from "../../contracts.ts";
 import { eligibleTitle, explicitFact, safeReference } from "../../memory/dream.ts";
@@ -7,7 +7,10 @@ import { isHistoricalTitle } from "../../memory/notebook.ts";
 import { browse, catalog, DIRECTORY_TITLE, folderPath, INDEX, indexMarkdown, memoryPath, newTitle, ROOT } from "../../memory/files.ts";
 import { CORE_PROFILE_TITLE } from "../../stores/index.ts";
 import "../pendingSink.ts";
+import { readPdfEntry } from "./pdfTool.ts";
 import { webSearch, fetchUrlContent } from "../../../tools/webSearch.ts";
+
+export { readPdfEntry };
 
 const MAX_SERVER_CONTEXT_CHARS = 4000;
 
@@ -209,7 +212,7 @@ export const fetchUrlContentEntry: ToolEntry = {
   name: "fetch_url_content",
   definition: {
     name: "fetch_url_content",
-    description: "Fetch the clean parsed text content of a specific, known URL.",
+    description: "Fetch clean text from a URL.",
     parameters: {
       type: "object",
       properties: { url: { type: "string", description: "The exact URL to fetch content for." } },
@@ -217,9 +220,12 @@ export const fetchUrlContentEntry: ToolEntry = {
     },
   },
   requiresHosts: [],
-  async execute(input) {
-    const raw = await fetchUrlContent({ url: input.url as string });
+  async execute(input, ctx) {
+    const raw = await fetchUrlContent({
+      url: input.url as string, outputBudget: ctx.outputBudget, allowDirectPdf: !ctx.autoMod, signal: ctx.abortSignal,
+    });
     if ("error" in raw) return { content: raw.error };
+    if (raw.pdf) return { content: raw.text };
     const lines: string[] = [`${raw.title ?? "(untitled)"} — ${raw.url}`];
     if (raw.publishedDate) lines.push(`published: ${raw.publishedDate}`);
     lines.push("", raw.text || "(no text content)");
@@ -298,4 +304,4 @@ export const updateProfileEntry: ToolEntry = {
   },
 };
 
-export const PORTABLE_TOOL_ENTRIES: ToolEntry[] = [memoryEntry, updateServerContextEntry, webSearchEntry, fetchUrlContentEntry, askQuestionEntry, resetConversationEntry, updateProfileEntry];
+export const PORTABLE_TOOL_ENTRIES: ToolEntry[] = [memoryEntry, updateServerContextEntry, webSearchEntry, fetchUrlContentEntry, readPdfEntry, askQuestionEntry, resetConversationEntry, updateProfileEntry];
