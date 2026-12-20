@@ -10,6 +10,7 @@ import { LocalTaskStore } from "./localDispatch/store.ts";
 import { createLocalDispatchRoute, type LocalDispatchRoute } from "./localDispatch/route.ts";
 import { discordTaskNotifier } from "./localDispatch/discordNotifier.ts";
 import logger from "./logger.ts";
+import { drainForShutdown, stopWithin, type SurfaceHandlers } from "./shutdown.ts";
 import { secrets } from "./secrets.ts";
 import { openaiProvider } from "./agent/client.ts";
 import { createAgentCore } from "./core/agentCore.ts";
@@ -39,7 +40,7 @@ import { startBuzzSurface } from "./surfaces/buzz/gateway.ts";
 import { registerBuzzProgressHooks } from "./surfaces/buzz/progress.ts";
 import { getBuzzCursor, setBuzzCursor } from "./db/buzzState.ts";
 import { createSlackApp } from "./surfaces/slack/connection.ts";
-import { superviseSlackApp } from "./surfaces/slack/supervisor.ts";
+import { startSlackWithRecovery, superviseSlackApp } from "./surfaces/slack/supervisor.ts";
 import { startSlackIngestion } from "./surfaces/slack/ingest.ts";
 import { startSlackAgentLoop, type SlackAgentClient } from "./surfaces/slack/gateway.ts";
 import { registerSlackProgressHooks } from "./surfaces/slack/progress.ts";
@@ -74,6 +75,34 @@ async function main() {
     capabilitySections: buildCapabilitySections,
   });
 
+  const cores = [core];
+  const surfaces: Pick<SurfaceHandlers, "drainHandlers">[] = [];
+  const buzzSurfaces: ReturnType<typeof startBuzzSurface>[] = [];
+
+  // Discord can already be recovering turns while Slack authentication is pending.
+  let slackApp: SlackApp | undefined;
+  let stopMcp: (() => Promise<void>) | undefined;
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info({ timeoutMs: config.shutdownDrainMs }, "Draining active turns");
+    await drainForShutdown(cores, surfaces, config.shutdownDrainMs);
+    for (const surface of buzzSurfaces) surface.stop();
+    await Promise.all([
+      stopWithin("MCP bridge", () => stopMcp?.()),
+      stopWithin("Discord", () => client.destroy()),
+      stopWithin("Slack", () => slackApp?.stop()),
+      stopWithin("sushii-mcp", closeSharedSushiMcpClients),
+    ]);
+    closeDb();
+    await stopWithin("telemetry", () => otelSDK?.shutdown());
+    process.exit(0);
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
   // A wiki can be fed by several surfaces, so the sweep factory switches on the source's surface.
   // Slack is captured lazily (its client + workspace URL are resolved further down, after auth.test)
   // and read only at sweep time — cron/command sweeps run after startup, so the holder is set by then;
@@ -84,7 +113,7 @@ async function main() {
     getSlack: () => slackWiki,
   });
 
-  startDiscordSurface({
+  surfaces.push(startDiscordSurface({
     client: client as Client<true>,
     core,
     store,
@@ -92,8 +121,9 @@ async function main() {
     hookBus,
     sandboxHost,
     makeWikiSourceContext,
-  });
+  }));
   await client.login(discordBotToken);
+  if (shuttingDown) return;
 
   // Non-conversational drivers bootstrap here, not inside a surface, so they don't depend on the
   // Discord gateway lifecycle (C14).
@@ -111,6 +141,7 @@ async function main() {
     const buzzBus = createHookBus();
     const buzzProgress = registerBuzzProgressHooks(buzzBus);
     const buzzCore = createAgentCore({ model, store, memory, tools, hooks: buzzBus, behavior: BUZZ_BEHAVIOR_INSTRUCTIONS, compactor, capabilitySections: buildCapabilitySections });
+    cores.push(buzzCore);
     // Empty list → one connection on the default relay (dev localhost), keyed "default".
     const relays = config.buzz.relayUrls.length ? config.buzz.relayUrls : [undefined];
     const wikiSources = getWikiSources();
@@ -127,7 +158,7 @@ async function main() {
       }
       const fsHost = wiki?.reads ? createWikiFsHost(wiki.wikiId) : undefined;
       try {
-        startBuzzSurface({
+        buzzSurfaces.push(startBuzzSurface({
           core: buzzCore,
           client: buzzClient,
           cursor: { get: () => getBuzzCursor(db, key), set: (c) => setBuzzCursor(db, key, c) },
@@ -138,7 +169,7 @@ async function main() {
           fsHost,
           sandboxHost,
           progress: buzzProgress,
-        });
+        }));
       } catch (err) {
         // A single unreachable / not-yet-admitted relay must not take down the bot or its siblings.
         logger.error({ err, relay: key }, "buzz surface failed to start for this relay");
@@ -148,10 +179,11 @@ async function main() {
     logger.info("BUZZ_PRIVATE_KEY not set — buzz surface disabled");
   }
 
+  surfaces.push(...buzzSurfaces);
+
   // Third surface: Slack (Phase 1 = raw ingestion only). The app is constructed once so a later
   // phase can attach an agent-loop consumer to the same instance before start(). Disabled unless
   // both tokens are set; any Slack failure is isolated so it can't take down Discord/buzz.
-  let slackApp: SlackApp | undefined;
   if (secrets.SLACK_BOT_TOKEN && secrets.SLACK_APP_TOKEN) {
     try {
       const slack = createSlackApp({ botToken: secrets.SLACK_BOT_TOKEN, appToken: secrets.SLACK_APP_TOKEN });
@@ -165,7 +197,9 @@ async function main() {
       const slackBus = createHookBus();
       const slackProgress = registerSlackProgressHooks(slackBus);
       const slackCore = createAgentCore({ model, store, memory, tools, hooks: slackBus, behavior: SLACK_BEHAVIOR_INSTRUCTIONS, compactor, capabilitySections: buildCapabilitySections });
+      cores.push(slackCore);
       const auth = await slackApp.client.auth.test();
+      if (shuttingDown) return;
       const selfId = auth.user_id as string;
       const selfName = (auth.user as string) ?? "sushii";
       const teamId = auth.team_id as string;
@@ -176,7 +210,7 @@ async function main() {
       // wiki fs host — the Slack agent reads exactly the wiki it contributes to.
       const slackWikiAssignment = wikiFor("slack", teamId);
       const slackFsHost = slackWikiAssignment?.reads ? createWikiFsHost(slackWikiAssignment.wikiId) : undefined;
-      startSlackAgentLoop(slackApp, {
+      const slackLoop = startSlackAgentLoop(slackApp, {
         core: slackCore,
         client: slackApp.client as unknown as SlackAgentClient,
         selfId,
@@ -187,8 +221,9 @@ async function main() {
         sandboxHost,
       });
 
+      surfaces.push(slackLoop);
       superviseSlackApp(slackApp, slack.receiver, { logger });
-      slackApp.start().catch((err) => logger.error({ err }, "Slack Socket Mode failed to start"));
+      startSlackWithRecovery(slackApp, slack.receiver, slackLoop.resumeInterrupted, logger);
       logger.info({ selfId, teamId }, "Slack ingestion + agent-loop surfaces started");
     } catch (err) {
       logger.error({ err }, "Slack surface failed to start");
@@ -198,6 +233,7 @@ async function main() {
     logger.info("SLACK_BOT_TOKEN / SLACK_APP_TOKEN not set — Slack surface disabled");
   }
 
+  if (shuttingDown) return;
   const mcpApp = buildMcpHttpApp(client as Client<true>);
   // MCP clients hold a GET open for server-initiated notifications that this stateless,
   // per-request transport never sends — the default 10s idle timeout logs a warning on every
@@ -218,37 +254,9 @@ async function main() {
     },
     websocket: localDispatch?.websocket ?? { message() {} },
   });
+  stopMcp = () => mcpServer.stop(true);
   if (localDispatch) logger.info("Local dispatch WebSocket route enabled");
   logger.info({ port: mcpServer.port }, "MCP bridge HTTP server listening");
-
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    logger.info("Shutting down...");
-    client.destroy();
-    mcpServer.stop();
-    try {
-      await slackApp?.stop();
-    } catch (err) {
-      logger.error({ err }, "Slack app stop failed");
-    }
-    try {
-      await closeSharedSushiMcpClients();
-    } catch (err) {
-      logger.error({ err }, "sushii-mcp client close failed");
-    }
-    closeDb();
-    try {
-      await otelSDK?.shutdown();
-    } catch (err) {
-      logger.error({ err }, "Telemetry flush failed");
-    }
-    process.exit(0);
-  };
-
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }
 
 main().catch(async (err) => {

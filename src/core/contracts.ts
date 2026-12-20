@@ -92,7 +92,13 @@ export interface AutoModTrigger {
   triggerMessageId?: string;
 }
 
+export type DeliveryMeta =
+  | { kind: "guild" | "dm"; channelId: string; threadId: string; guildId?: string; channelRef?: ChannelRef; triggerMessageId?: string }
+  | { channelId: string; threadTs: string; triggerTs: string }
+  | { channelId: string; threadRoot: string; eventId: string };
+
 export interface InboundMessage {
+  deliveryMeta?: DeliveryMeta;
   /** Author-only text for notebook search, excluding quoted context. */
   authoredText?: string;
   /** Internal first-run scan, never a user request. */
@@ -237,6 +243,7 @@ export interface TurnPromptContext {
  * is a matter of stubbing this, not the core.
  */
 export interface SurfaceSession {
+  readonly deliveryMeta?: DeliveryMeta;
   readonly capabilities: SurfaceCapabilities;
   readonly renderer: PlatformRenderer;
   readonly selfId: string;
@@ -306,6 +313,7 @@ export interface HookEvents {
   onPaused(ctx: { conversation: ConversationRef; pending: PendingInteraction }): void;
   onTurnEnd(ctx: TurnEndContext): void;
   onTurnError(ctx: { conversation: ConversationRef }): void;
+  onInterrupted(ctx: { conversation: ConversationRef }): void;
   onCancelled(ctx: { conversation: ConversationRef }): void;
 }
 
@@ -429,7 +437,37 @@ export interface ConversationData {
   initialThreadContext: string | null;
 }
 
+export const MAX_RESUME_ATTEMPTS = 2;
+
+export interface ActiveRun {
+  triggerImages?: string[];
+  conversation: ConversationRef;
+  initiator: AuthorRef;
+  owner: AuthorRef | null;
+  knownUsers: AuthorRef[];
+  authoredText: string;
+  pendingQueue: InboundMessage[];
+  deliveryMeta?: DeliveryMeta;
+  lastUserAuthor: AuthorRef;
+  status: "running" | "interrupted";
+  resumeAttempts: number;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface ActiveRunStore {
+  transaction(fn: () => void): void;
+  upsertActiveRun(run: ActiveRun): void;
+  updateActiveRunCheckpoint(run: ActiveRun): void;
+  markActiveRunInterrupted(run: ActiveRun): void;
+  getResumableRun(key: string): ActiveRun | undefined;
+  listResumableRuns(surface: SurfaceId, spaceId?: string): ActiveRun[];
+  incrementResumeAttempt(run: ActiveRun): ActiveRun | undefined;
+  deleteActiveRun(key: string, expected?: ActiveRun): void;
+}
+
 export interface ConversationStore {
+  readonly activeRuns?: ActiveRunStore;
   load(ref: ConversationRef): ConversationData;
   save(ref: ConversationRef, data: ConversationData): void;
   deleteStale(maxAgeMs: number): void;
@@ -485,12 +523,19 @@ export type CancelOutcome =
 
 export type AgentTurnResult =
   | { status: "completed"; reply: AgentReply }
+  | { status: "interrupted" } // shutdown, no cancellation notice
   | { status: "queued" } // mid-loop injection accepted
   | { status: "paused"; pending: PendingInteraction }
   | { status: "cancelled" }
   | { status: "error"; message: string };
 
 export interface AgentCore {
+  isDraining(): boolean;
+  drain(timeoutMs: number): Promise<void>;
+  /** Marks startup candidates pending until resumed or discarded. Exhausted runs receive only a notice. */
+  listResumableRuns(surface: SurfaceId, spaceId?: string): ActiveRun[];
+  discardRecovery(run: ActiveRun): void;
+  resumeInterrupted(run: ActiveRun, session: SurfaceSession): Promise<AgentTurnResult>;
   /** Primary entry. The core decides queue-or-run internally; delivery happens through `session`,
    *  the returned result is for the surface's own lifecycle/persistence decisions (no second render). */
   handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult>;

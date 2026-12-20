@@ -1,4 +1,9 @@
-import { describe, expect, mock, test, beforeEach } from "bun:test";
+import { Database } from "bun:sqlite";
+import { MAX_RESUME_AGE_MS, MAX_RESUME_ATTEMPTS } from "../db/activeRuns.ts";
+import { resetConversationEntry } from "./tools/portable/tools.ts";
+import { applySchema } from "../db/index.ts";
+import { SqliteConversationStore } from "./stores/conversationStore.ts";
+import { describe, expect, mock, test, beforeEach, afterEach } from "bun:test";
 import type {
   AgentReply,
   AuthorRef,
@@ -624,6 +629,490 @@ describe("agent loop reliability", () => {
     };
     return { resolve: () => [entry as ToolEntry<keyof ToolHosts>] };
   }
+
+  describe("durable shutdown and restart", () => {
+    let db: Database;
+    let store: SqliteConversationStore;
+    const key = "discord:thread1";
+    const route = { kind: "guild" as const, guildId: ref.spaceId, channelId: "parent", threadId: ref.conversationId };
+    const session = () => fakeSession({ deliveryMeta: route });
+    const waitForAbort = (signal?: AbortSignal) => new Promise<never>((_, reject) => {
+      signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+    beforeEach(() => {
+      db = new Database(":memory:");
+      applySchema(db);
+      store = new SqliteConversationStore(db);
+    });
+    afterEach(() => db.close());
+
+    test("the first prompt is durable before the provider runs and a fast drain never aborts", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      const release = Promise.withResolvers<void>();
+      let signal: AbortSignal | undefined;
+      respond = async (_, params) => {
+        signal = params.abortSignal;
+        await release.promise;
+        return done;
+      };
+      const turn = core.handleInbound(inbound("u1", "initial request"), session());
+      expect(store.load(ref).messages[0].content).toContain("initial request");
+      expect(store.activeRuns.getActiveRun(key)).toMatchObject({ status: "running", deliveryMeta: route });
+      const drain = core.drain(1000);
+      expect(core.isDraining()).toBe(true);
+      release.resolve();
+      await drain;
+      expect(signal?.aborted).toBe(false);
+      expect((await turn).status).toBe("completed");
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("a hard crash during iteration zero resumes the running SQLite snapshot", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      respond = async (_, params) => waitForAbort(params.abortSignal);
+      const turn = core.handleInbound(inbound("u1", "survive a crash"), session());
+      const snapshot = db.serialize();
+      core.cancel(ref, author("u1"));
+      await turn;
+
+      const reopened = Database.deserialize(snapshot);
+      try {
+        const recovered = new SqliteConversationStore(reopened);
+        const restart = createAgentCore({ ...deps, store: recovered });
+        const [run] = restart.listResumableRuns("discord");
+        expect(run.status).toBe("running");
+        respond = async () => done;
+        expect((await restart.resumeInterrupted(run, session())).status).toBe("completed");
+        const history = recovered.load(ref).messages;
+        expect(history.map(m => m.role)).toEqual(["user", "assistant"]);
+        expect(history[0].content).toContain("survive a crash");
+        expect(recovered.activeRuns.getActiveRun(key)).toBeUndefined();
+      } finally {
+        reopened.close();
+      }
+    });
+
+    test("deadline abort preserves completed actions, taint and the unread queue, then resumes once", async () => {
+      let cleaned = false;
+      const owners: (AuthorRef | null)[] = [];
+      const tools = writeTool(async (_, ctx) => {
+        owners.push(ctx.owner);
+        ctx.turnResources!.onCleanup(async () => { await Bun.sleep(5); cleaned = true; });
+        return { content: "action confirmed" };
+      });
+      const { deps, hooks } = coreDeps({ tools });
+      const cancelled = mock(() => {});
+      const unread = mock(() => {});
+      const ended = mock(() => {});
+      hooks.on("onCancelled", cancelled);
+      hooks.on("onUndelivered", unread);
+      hooks.on("onTurnEnd", ended);
+      const core = createAgentCore({ ...deps, store });
+      const blocked = Promise.withResolvers<void>();
+      respond = async (n, params) => {
+        if (n === 1) {
+          await core.handleInbound(inbound("u2", "change the plan"), session());
+          return done;
+        }
+        if (n === 2) return batch([call("already-ran")]);
+        blocked.resolve();
+        return waitForAbort(params.abortSignal);
+      };
+      const turn = core.handleInbound(inbound("u1", "original prompt"), session());
+      await blocked.promise;
+      const drain = core.drain(5);
+      const later = { ...inbound("u1", "one more thing"), sentAt: new Date("2026-11-20T09:10Z") };
+      expect(await core.handleInbound(later, session())).toEqual({ status: "queued" });
+      expect(store.activeRuns.getActiveRun(key)?.pendingQueue).toEqual([later]);
+      await drain;
+      expect(await turn).toEqual({ status: "interrupted" });
+      expect(cleaned).toBe(true);
+      expect(cancelled).not.toHaveBeenCalled();
+      expect(unread).not.toHaveBeenCalled();
+      expect(ended).not.toHaveBeenCalled();
+      expect(store.load(ref).messages.map(m => m.role)).toEqual(["user", "user", "assistant", "tool"]);
+      const restart = createAgentCore({ ...deps, store: new SqliteConversationStore(db) });
+      const [run] = restart.listResumableRuns("discord");
+      expect(run).toMatchObject({
+        owner: null, initiator: author("u1"), knownUsers: [author("u2")], status: "interrupted",
+        authoredText: "change the plan", pendingQueue: [later],
+      });
+      const deliver = mock(async () => ({}));
+      respond = async (n, params) => {
+        if (n === 4) {
+          const prompt = JSON.stringify(params.messages);
+          expect(prompt.match(/original prompt/g)).toHaveLength(1);
+          expect(prompt.match(/one more thing/g)).toHaveLength(1);
+          expect(prompt).toContain("action confirmed");
+          expect(prompt).toContain("sandbox_agent session was reset");
+          expect(store.activeRuns.getActiveRun(key)).toMatchObject({ owner: null, pendingQueue: [], resumeAttempts: 1 });
+          return batch([call("new-action")]);
+        }
+        return done;
+      };
+      expect((await restart.resumeInterrupted(run, fakeSession({ deliver }))).status).toBe("completed");
+      expect(owners).toEqual([null, null]);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+      const history = JSON.stringify(store.load(ref).messages);
+      expect(history).not.toContain("restarted mid-turn");
+      expect(history.match(/original prompt/g)).toHaveLength(1);
+      expect(history.match(/one more thing/g)).toHaveLength(1);
+      expect(history.match(/already-ran/g)).toHaveLength(2);
+    });
+
+    test("new arrivals during drain are parked, coalesced and tainted before the resumed model request", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(1);
+      expect(await core.handleInbound(inbound("u1", "first"), session())).toEqual({ status: "interrupted" });
+      await core.handleInbound(inbound("u2", "second"), session());
+      expect(callCount).toBe(0);
+      const next = createAgentCore({ ...deps, store });
+      const [run] = next.listResumableRuns("discord");
+      expect(run).toMatchObject({ status: "interrupted", owner: author("u1"), pendingQueue: [inbound("u2", "second")] });
+      respond = async () => {
+        expect(store.activeRuns.getActiveRun(key)).toMatchObject({ owner: null, pendingQueue: [], authoredText: "second" });
+        return done;
+      };
+      expect((await next.resumeInterrupted(run, session())).status).toBe("completed");
+      expect(store.load(ref).messages.map(m => m.role)).toEqual(["user", "user", "assistant"]);
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("only pending recovery can park arrivals, and parking never renews the original age", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(0);
+      await core.handleInbound(inbound("u1"), session());
+      const startedAt = Date.now() - MAX_RESUME_AGE_MS + 30_000;
+      const original = { ...store.activeRuns.getActiveRun(key)!, startedAt, updatedAt: startedAt };
+      store.activeRuns.upsertActiveRun(original);
+      await core.handleInbound(inbound("u1", "during drain"), session());
+
+      const restart = createAgentCore({ ...deps, store });
+      const [run] = restart.listResumableRuns("discord");
+      expect((await restart.handleInbound(inbound("u1", "during lookup"), session())).status).toBe("queued");
+      expect(store.activeRuns.getActiveRun(key)).toMatchObject({ startedAt, updatedAt: startedAt });
+      expect((await restart.resumeInterrupted(run, session())).status).toBe("completed");
+      expect(JSON.stringify(store.load(ref))).toContain("during lookup");
+
+      store.activeRuns.upsertActiveRun(original);
+      expect((await restart.handleInbound(inbound("u1", "fresh"), session())).status).toBe("completed");
+      expect(callCount).toBe(2);
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("failed route lookup reports arrivals parked while recovery was pending", async () => {
+      const { deps, hooks } = coreDeps();
+      const unread = mock(() => {});
+      hooks.on("onUndelivered", unread);
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(0);
+      await core.handleInbound(inbound("u1"), session());
+      const restart = createAgentCore({ ...deps, store });
+      const [run] = restart.listResumableRuns("discord");
+      const later = inbound("u2", "arrived during lookup");
+      expect((await restart.handleInbound(later, session())).status).toBe("queued");
+      restart.discardRecovery(run);
+      expect(unread).toHaveBeenCalledWith({ conversation: run.conversation, inbound: later });
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+      expect((await restart.handleInbound(inbound("u2", "fresh"), session())).status).toBe("completed");
+    });
+
+    test("a crash inside the only tool preserves its paired unknown outcome in the resumed prompt", async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const tools = writeTool(async () => {
+        entered.resolve();
+        await release.promise;
+        return { content: "written" };
+      });
+      const { deps } = coreDeps({ tools });
+      const core = createAgentCore({ ...deps, store });
+      respond = async n => n === 1 ? batch([call("side-effect")]) : done;
+      const turn = core.handleInbound(inbound("u1"), session());
+      await entered.promise;
+      const snapshot = db.serialize();
+      release.resolve();
+      await turn;
+
+      const reopened = Database.deserialize(snapshot);
+      try {
+        const recovered = new SqliteConversationStore(reopened);
+        const history = recovered.load(ref).messages;
+        expect(history.map(m => m.role)).toEqual(["user", "assistant", "tool"]);
+        expect(history[2].content).toMatchObject([{ toolCallId: "side-effect", output: { value: expect.stringContaining("Verify the outcome") } }]);
+        const restart = createAgentCore({ ...deps, store: recovered });
+        const [run] = restart.listResumableRuns("discord");
+        let prompt = "";
+        respond = async (_, params) => { prompt = JSON.stringify(params.messages); return done; };
+        expect((await restart.resumeInterrupted(run, session())).status).toBe("completed");
+        expect(prompt.match(/side-effect/g)).toHaveLength(2);
+        expect(prompt).toContain("Verify the outcome");
+      } finally {
+        reopened.close();
+      }
+    });
+
+    test("delivery failure keeps the completed assistant answer and clears the run", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      const result = await core.handleInbound(inbound("u1"), fakeSession({
+        async deliver() { throw new Error("second message failed"); },
+      }));
+      expect(result).toEqual({ status: "error", message: "second message failed" });
+      expect(store.load(ref).messages.at(-1)).toEqual({ role: "assistant", content: "done" });
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    for (const followUp of [false, true]) {
+      test("shutdown after reset " + (followUp ? "resumes just the new user and tool steps" : "leaves no empty run"), async () => {
+        const write = writeTool(async () => ({ content: "post-reset result" }));
+        const { deps } = coreDeps({ tools: { resolve: (...args) => [resetConversationEntry, ...write.resolve(...args)] } });
+        const core = createAgentCore({ ...deps, store });
+        const blocked = Promise.withResolvers<void>();
+        respond = async (n, params) => {
+          if (n === 1) return batch([{ ...call("clear", {}), toolName: "reset_conversation" }]);
+          if (followUp && n === 2) {
+            await core.handleInbound(inbound("u2", "new question"), session());
+            return done;
+          }
+          if (followUp && n === 3) return batch([call("after-reset")]);
+          blocked.resolve();
+          return waitForAbort(params.abortSignal);
+        };
+        const turn = core.handleInbound(inbound("u1", "old question"), fakeSession({ promptContext: () => ({ threadContext: "old context" }) }));
+        await blocked.promise;
+        await core.drain(0);
+        expect((await turn).status).toBe("interrupted");
+        const restart = createAgentCore({ ...deps, store });
+        const runs = restart.listResumableRuns("discord");
+        expect(store.load(ref).initialThreadContext).toBe("");
+        if (!followUp) {
+          expect(store.load(ref).messages).toEqual([]);
+          expect(runs).toEqual([]);
+          return;
+        }
+        expect(store.load(ref).messages.map(m => m.role)).toEqual(["user", "assistant", "tool"]);
+        let prompt = "";
+        respond = async (_, params) => { prompt = JSON.stringify(params.messages); return done; };
+        expect((await restart.resumeInterrupted(runs[0], session())).status).toBe("completed");
+        expect(prompt).toContain("new question");
+        expect(prompt).toContain("post-reset result");
+        expect(prompt).not.toContain("old question");
+        expect(prompt).not.toContain("old context");
+      });
+    }
+
+    test("a crash immediately after reset quietly retires the empty checkpoint on boot", async () => {
+      const { deps, hooks } = coreDeps({ tools: { resolve: () => [resetConversationEntry] } });
+      const failed = mock(() => {});
+      hooks.on("onTurnError", failed);
+      const core = createAgentCore({ ...deps, store });
+      const cleared = Promise.withResolvers<void>();
+      respond = async (n, params) => {
+        if (n === 1) return batch([{ ...call("clear", {}), toolName: "reset_conversation" }]);
+        cleared.resolve();
+        return waitForAbort(params.abortSignal);
+      };
+      const turn = core.handleInbound(inbound("u1", "clear"), session());
+      await cleared.promise;
+      const snapshot = db.serialize();
+      await core.drain(0);
+      await turn;
+      const reopened = Database.deserialize(snapshot);
+      try {
+        const recovered = new SqliteConversationStore(reopened);
+        const restart = createAgentCore({ ...deps, store: recovered });
+        const [run] = restart.listResumableRuns("discord");
+        expect((await restart.resumeInterrupted(run, session())).status).toBe("interrupted");
+        expect(recovered.activeRuns.getActiveRun(key)).toBeUndefined();
+        expect(failed).not.toHaveBeenCalled();
+        expect(callCount).toBe(2);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    test("aborting an autonomous turn reports its unread human queue", async () => {
+      const { deps, hooks } = coreDeps();
+      const unread = mock(() => {});
+      hooks.on("onUndelivered", unread);
+      const core = createAgentCore({ ...deps, store });
+      respond = async (_, params) => waitForAbort(params.abortSignal);
+      const platform = { surface: "discord" as const, autoModTrigger: { ruleName: "rule", keyword: "", channelId: "c", content: "x" } };
+      const turn = core.handleInbound({ ...inbound("u1"), platform }, session());
+      const later = inbound("u2", "help");
+      await core.handleInbound(later, session());
+      await core.drain(0);
+      expect((await turn).status).toBe("interrupted");
+      expect(unread).toHaveBeenCalledWith({ conversation: ref, inbound: later });
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("late note persistence after database closure cannot reject the interrupted turn", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      respond = async (_, params) => {
+        try { return await waitForAbort(params.abortSignal); }
+        finally { db.close(); }
+      };
+      const turn = core.handleInbound(inbound("u1"), session());
+      core.appendSystemNote(ref, "late note");
+      await core.drain(0);
+      expect(await turn).toEqual({ status: "interrupted" });
+    });
+
+    test("trigger screenshots survive restart without becoming permanent history", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(0);
+      const url = "https://cdn.discordapp.com/attachments/123/456/screenshot.png";
+      await core.handleInbound({ ...inbound("u1"), attachments: [{ kind: "image", url }] }, session());
+      const followUp = "https://cdn.discordapp.com/attachments/123/456/details.png";
+      await core.handleInbound({ ...inbound("u1"), attachments: [{ kind: "image", url: followUp }] }, session());
+      const restart = createAgentCore({ ...deps, store });
+      const [run] = restart.listResumableRuns("discord");
+      expect(run.triggerImages).toEqual([url]);
+      let prompt = "";
+      respond = async (_, params) => {
+        prompt = JSON.stringify(params.messages);
+        expect(store.activeRuns.getActiveRun(key)?.triggerImages).toEqual([url, followUp]);
+        return done;
+      };
+      expect((await restart.resumeInterrupted(run, session())).status).toBe("completed");
+      expect(prompt).toContain(url);
+      expect(prompt).toContain(followUp);
+      expect(JSON.stringify(store.load(ref))).not.toContain(url);
+    });
+
+    test("exhausted recovery attempts notify once and clean up even if the notice fails", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(0);
+      await core.handleInbound(inbound("u1"), session());
+      store.activeRuns.upsertActiveRun({ ...store.activeRuns.getActiveRun(key)!, resumeAttempts: MAX_RESUME_ATTEMPTS });
+      const restart = createAgentCore({ ...deps, store });
+      const [run] = restart.listResumableRuns("discord");
+      const notices: AgentReply[] = [];
+      await restart.resumeInterrupted(run, fakeSession({ async deliver(reply) {
+        notices.push(reply);
+        throw new Error("cannot send");
+      } }));
+      expect(notices).toHaveLength(1);
+      expect(JSON.stringify(notices)).toContain("couldn't resume automatically");
+      expect(callCount).toBe(0);
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("a partially completed batch keeps result pairing until the remaining tool returns", async () => {
+      const release = Promise.withResolvers<void>();
+      const running = Promise.withResolvers<void>();
+      const tools = writeTool(async ({ id }) => {
+        if (id === "second") {
+          running.resolve();
+          await release.promise;
+        }
+        return { content: "wrote " + id };
+      });
+      const { deps } = coreDeps({ tools });
+      const core = createAgentCore({ ...deps, store });
+      respond = async n => n === 1 ? batch([call("a", { id: "first" }), call("b", { id: "second" })]) : done;
+      const turn = core.handleInbound(inbound("u1"), session());
+      await running.promise;
+      await Bun.sleep(0);
+      const history = store.load(ref).messages;
+      expect(history.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+      expect(history.at(-1)?.content).toMatchObject([
+        { toolCallId: "a", output: { value: "wrote first" } },
+        { toolCallId: "b", output: { value: expect.stringContaining("Verify the outcome") } },
+      ]);
+      release.resolve();
+      expect((await turn).status).toBe("completed");
+      expect(JSON.stringify(store.load(ref))).toContain("wrote second");
+      expect(JSON.stringify(store.load(ref))).not.toContain("Verify the outcome");
+    });
+
+    test("a follow-up during final delivery survives drain as a new request", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      const delivering = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const turn = core.handleInbound(inbound("u1"), fakeSession({ deliveryMeta: route, async deliver() {
+        delivering.resolve();
+        await release.promise;
+        return {};
+      } }));
+      await delivering.promise;
+      const drain = core.drain(1000);
+      const later = inbound("u2", "follow up");
+      await core.handleInbound(later, session());
+      release.resolve();
+      await drain;
+      expect((await turn).status).toBe("completed");
+      const next = createAgentCore({ ...deps, store });
+      const [run] = next.listResumableRuns("discord");
+      expect(run).toMatchObject({ initiator: author("u2"), pendingQueue: [later] });
+      expect((await next.resumeInterrupted(run, session())).status).toBe("completed");
+      expect(store.load(ref).messages.map(m => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    });
+
+    test("a pause clears the durable run and a button continuation gets a fresh checkpoint", async () => {
+      const tools = writeTool(async (_, ctx) => {
+        ctx.pending!.push({ kind: "question", payload: { question: "Choose", choices: ["a", "b"], authorizedResponder: author("u1") } });
+        return { content: "pending" };
+      });
+      const { deps } = coreDeps({ tools });
+      const core = createAgentCore({ ...deps, store });
+      respond = async n => n === 1 ? batch([call("pause")]) : done;
+      const result = await core.handleInbound(inbound("u1"), session());
+      expect(result.status).toBe("paused");
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+      const resumed = core.resume(ref, { kind: "question-answer", choice: "b", by: author("u1") }, session());
+      expect(store.activeRuns.getActiveRun(key)).toMatchObject({ deliveryMeta: route, resumeAttempts: 0 });
+      expect((await resumed).status).toBe("completed");
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+    });
+
+    test("stale and exhausted snapshots cannot restart or leave rows", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      await core.drain(1);
+      await core.handleInbound(inbound("u1"), session());
+      const restart = createAgentCore({ ...deps, store });
+      const [run] = restart.listResumableRuns("discord");
+      for (const stale of [{ ...run, resumeAttempts: 2 }, { ...run, startedAt: Date.now() - 600_001 }]) {
+        store.activeRuns.upsertActiveRun(stale);
+        await restart.resumeInterrupted(stale, session());
+        expect(db.query("SELECT * FROM active_runs").all()).toEqual([]);
+      }
+      expect(callCount).toBe(0);
+    });
+
+    test("user cancellation and provider errors clear the run, scans and automod never create one", async () => {
+      const { deps } = coreDeps();
+      const core = createAgentCore({ ...deps, store });
+      respond = async (_, params) => waitForAbort(params.abortSignal);
+      const turn = core.handleInbound(inbound("u1"), session());
+      core.cancel(ref, author("u1"));
+      expect(await turn).toEqual({ status: "cancelled" });
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+      respond = async () => { throw new Error("provider failed"); };
+      expect((await core.handleInbound(inbound("u1"), session())).status).toBe("error");
+      expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+      respond = async () => {
+        expect(store.activeRuns.getActiveRun(key)).toBeUndefined();
+        return done;
+      };
+      expect((await core.handleInbound({ ...inbound("u1"), serverScan: true }, session())).status).toBe("completed");
+      const platform = { surface: "discord" as const, autoModTrigger: { ruleName: "rule", keyword: "", channelId: "c", content: "x" } };
+      expect((await core.handleInbound({ ...inbound("u1"), platform }, session())).status).toBe("completed");
+    });
+  });
 
   test("cancellation aborts the in-flight provider request and is not reported as an error", async () => {
     const { deps } = coreDeps();

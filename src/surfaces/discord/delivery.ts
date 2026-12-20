@@ -9,6 +9,7 @@ import {
   TextDisplayBuilder,
   type Message,
   type MessageCreateOptions,
+  type DMChannel,
   type ThreadChannel,
 } from "discord.js";
 import { getLogger } from "../../logger.ts";
@@ -137,7 +138,7 @@ export class ToolProgressTracker {
   private static readonly DEBOUNCE_MS = 500;
   private static readonly VISIBLE_LINES = 3;
 
-  constructor(private thread: ThreadChannel) {}
+  constructor(private thread: ThreadChannel | DMChannel) {}
 
   add(tools: { name: string; input: Record<string, unknown> }[]): void {
     for (const { name, input } of tools) {

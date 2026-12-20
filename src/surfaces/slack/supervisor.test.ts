@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { computeBackoffMs, FlapTracker, DEFAULT_FLAP_POLICY, type FlapPolicy } from "./supervisor.ts";
+import { EventEmitter } from "node:events";
+import type { App, SocketModeReceiver } from "@slack/bolt";
+import logger from "../../logger.ts";
+import { startSlackWithRecovery, computeBackoffMs, FlapTracker, DEFAULT_FLAP_POLICY, type FlapPolicy } from "./supervisor.ts";
 
 const policy: FlapPolicy = { windowMs: 60_000, maxFlaps: 5, baseMs: 1_000, capMs: 300_000, stableResetMs: 120_000 };
 
@@ -49,4 +52,16 @@ describe("FlapTracker", () => {
 test("DEFAULT_FLAP_POLICY is exported and sane", () => {
   expect(DEFAULT_FLAP_POLICY.maxFlaps).toBeGreaterThan(1);
   expect(DEFAULT_FLAP_POLICY.capMs).toBeGreaterThanOrEqual(DEFAULT_FLAP_POLICY.baseMs);
+});
+
+test("a later Slack connection recovers once after the initial start rejects", async () => {
+  const client = new EventEmitter();
+  const app = { async start() { throw new Error("unavailable"); } } as unknown as App;
+  let recoveries = 0;
+  startSlackWithRecovery(app, { client } as unknown as SocketModeReceiver, async () => { recoveries++; }, logger);
+  await Bun.sleep(0);
+  expect(recoveries).toBe(0);
+  client.emit("connected");
+  client.emit("connected");
+  expect(recoveries).toBe(1);
 });

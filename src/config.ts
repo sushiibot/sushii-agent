@@ -18,6 +18,7 @@ export interface Config {
   dreamModel: string;
   openaiContextLimit: number;
   databasePath: string;
+  shutdownDrainMs: number;
   feedbackPath: string;
   /** Derived solely from each team's discord blocks (+ each discord space's own statusChannelId) —
    *  see teamGuildConfigs/applyStatusChannelOverrides. A guild not in any team has no entry. */
@@ -242,6 +243,7 @@ export const config: Config = {
   compactionModel: optional("COMPACTION_MODEL", ""),
   dreamModel: optional("DREAM_MODEL", "deepseek/deepseek-v4.1-flash-1214"),
   openaiContextLimit: positiveInt("OPENAI_CONTEXT_LIMIT", 200000),
+  shutdownDrainMs: positiveInt("SHUTDOWN_DRAIN_MS", 45_000),
   databasePath: optional("DATABASE_PATH", "./data/sushii-agent.db"),
   feedbackPath: optional("FEEDBACK_PATH", "./data/feedback"),
   guildConfig: derivedGuildConfig,

@@ -1,6 +1,7 @@
 import type { App } from "@slack/bolt";
 import { trace } from "@opentelemetry/api";
-import type { AgentCore, AuthorRef, ConversationRef, FsHost, InboundAttachment, InboundMessage, SandboxHost } from "../../core/contracts.ts";
+import type { ActiveRun, AgentCore, AuthorRef, ConversationRef, FsHost, InboundAttachment, InboundMessage, SandboxHost } from "../../core/contracts.ts";
+import { SurfaceHandlers } from "../../shutdown.ts";
 import { getLogger } from "../../logger.ts";
 import { SlackSurfaceSession, segmentsToText, type SlackPostClient } from "./session.ts";
 import { SlackToolProgress, type SlackProgressRegistry } from "./progress.ts";
@@ -86,7 +87,7 @@ function mapAttachments(files: SlackFile[] | undefined, channel: string, message
 
 /** Starts the Slack agent loop on the shared Bolt app: app_mention in channels, every message in a
  *  DM. Coexists with Phase 1 ingestion (registered separately on the same app). */
-export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
+export function startSlackAgentLoop(app: App, deps: SlackAgentDeps) {
   const { core, client, selfId, selfName, teamId } = deps;
   const nameCache = new Map<string, string>();
 
@@ -139,10 +140,6 @@ export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
     const rawText = event.text ?? "";
     const text = isPrivate ? rawText.trim() : stripBotMention(rawText, selfId);
     const replyTo = event.thread_ts && event.thread_ts !== ts ? await fetchReplyTo(channel, event.thread_ts) : null;
-    const session = new SlackSurfaceSession({
-      client, selfId, selfName, channelId: channel, threadTs,
-      fsHost: deps.fsHost, sandboxHost: deps.sandboxHost,
-    });
     const inbound: InboundMessage = {
       conversation,
       author: { surface: SURFACE, userId: user, username: displayName, displayName },
@@ -151,14 +148,40 @@ export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
       replyTo,
       attachments: mapAttachments(event.files, channel, ts),
       platform: { surface: SURFACE },
+      deliveryMeta: { channelId: channel, threadTs, triggerTs: ts },
     };
 
+    await dispatch(inbound);
+  };
+
+  const handlers = new SurfaceHandlers();
+  const tracking = new Set<string>();
+  const dispatch = async (input: InboundMessage | ActiveRun) => {
+    const { conversation, deliveryMeta } = input;
+    if (!deliveryMeta || !("threadTs" in deliveryMeta) || !deliveryMeta.channelId ||
+        deliveryMeta.threadTs !== conversation.conversationId || conversation.spaceId !== teamId || conversation.surface !== SURFACE) {
+      if ("initiator" in input) core.discardRecovery(input);
+      logger.warn("Skipping invalid Slack delivery route");
+      return;
+    }
+    const { channelId: channel, threadTs, triggerTs: ts } = deliveryMeta;
+    const session = new SlackSurfaceSession({
+      client, selfId, selfName, channelId: channel, threadTs,
+      fsHost: deps.fsHost, sandboxHost: deps.sandboxHost,
+    });
     await tracer.startActiveSpan("slack.message", { attributes: { "slack.channel": channel, "slack.team": teamId } }, async (span) => {
       const tracker = new SlackToolProgress(client, channel, threadTs);
-      deps.progress?.track(conversation, tracker);
+      const key = conversation.conversationId;
+      const ownsTracker = !tracking.has(key);
+      if (ownsTracker) {
+        tracking.add(key);
+        deps.progress?.track(conversation, tracker);
+      }
       let errorText: string | undefined;
       try {
-        const res = await core.handleInbound(inbound, session);
+        const res = "initiator" in input
+          ? await core.resumeInterrupted(input, session)
+          : await core.handleInbound(input, session);
         if (res.status === "error") {
           logger.error({ ts, message: res.message }, "slack turn errored");
           errorText = `${GENERIC_ERROR}\n(trace: ${span.spanContext().traceId})`;
@@ -171,7 +194,10 @@ export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
         errorText = `${GENERIC_ERROR}\n(trace: ${span.spanContext().traceId})`;
       } finally {
         await tracker.finalize(errorText).catch(() => {});
-        deps.progress?.untrack(conversation);
+        if (ownsTracker) {
+          tracking.delete(key);
+          deps.progress?.untrack(conversation);
+        }
         span.end();
       }
     });
@@ -182,7 +208,7 @@ export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
   app.event("app_mention", async ({ event }) => {
     const e = event as unknown as SlackTriggerEvent;
     if (e.bot_id || e.user === selfId) return; // never answer ourselves
-    await handleTrigger(e, false).catch((err) => logger.error({ err }, "slack app_mention handler failed"));
+    await handlers.track(handleTrigger(e, false)).catch((err) => logger.error({ err }, "slack app_mention handler failed"));
   });
 
   // DMs: respond to every message in an `im` channel. A channel mention ALSO arrives here as a
@@ -193,6 +219,17 @@ export function startSlackAgentLoop(app: App, deps: SlackAgentDeps): void {
     const e = event as unknown as SlackTriggerEvent;
     if (e.channel_type !== "im") return;
     if (e.bot_id || e.user === selfId || e.subtype) return;
-    await handleTrigger(e, true).catch((err) => logger.error({ err }, "slack DM handler failed"));
+    await handlers.track(handleTrigger(e, true)).catch((err) => logger.error({ err }, "slack DM handler failed"));
   });
+
+  return {
+    drainHandlers: (timeoutMs: number) => handlers.drainHandlers(timeoutMs),
+    async resumeInterrupted() {
+      await Promise.all(core.listResumableRuns(SURFACE, teamId).map(run =>
+        handlers.track(dispatch(run)).catch(err => {
+          core.discardRecovery(run);
+          logger.error({ err }, "Slack recovery failed");
+        })));
+    },
+  };
 }

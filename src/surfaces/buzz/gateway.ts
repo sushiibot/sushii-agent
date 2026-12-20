@@ -1,6 +1,7 @@
 import * as nip19 from "nostr-tools/nip19";
 import { trace } from "@opentelemetry/api";
-import type { AgentCore, ConversationRef, FsHost, InboundMessage, SandboxHost } from "../../core/contracts.ts";
+import type { ActiveRun, AgentCore, ConversationRef, FsHost, InboundMessage, SandboxHost } from "../../core/contracts.ts";
+import { SurfaceHandlers } from "../../shutdown.ts";
 import { getLogger } from "../../logger.ts";
 import { channelIdOf, type BuzzChannel, type BuzzClient, type BuzzEvent } from "./buzzClient.ts";
 import { BuzzSurfaceSession, segmentsToText } from "./session.ts";
@@ -92,7 +93,7 @@ export interface BuzzSurfaceDeps {
 }
 
 /** Starts the buzz mention subscription + presence heartbeat. Returns stop() (for tests/shutdown). */
-export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
+export function startBuzzSurface(deps: BuzzSurfaceDeps) {
   const { core, client, cursor: cursorStore, serverContext, displayName, relayLabel } = deps;
   const spaceId = deps.spaceId ?? DEFAULT_SPACE_ID;
   logger.info({ relay: relayLabel }, "buzz surface starting");
@@ -119,7 +120,13 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
     scanInFlight = null;
   };
 
+  // The relay may backfill a trigger whose loop was checkpointed before the cursor advanced.
+  const recovering = new Set<string>();
   const handleEvent = async (event: BuzzEvent): Promise<void> => {
+    if (recovering.delete(event.id)) {
+      cursorStore.set(Math.max(cursorStore.get(), event.createdAt));
+      return;
+    }
     const channelId = channelIdOf(event);
     if (!channelId) {
       logger.warn({ eventId: event.id }, "buzz mention has no channel (h) tag, skipping");
@@ -149,50 +156,83 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
       // gating disclosure on privacy (team_config) must not trust it.
       privacyUnverified: chType === "unknown",
     };
-    const session = new BuzzSurfaceSession({
-      client, ownPubkey: selfPubkey, channelId, replyToId: threadRoot,
-      fsHost: deps.fsHost, sandboxHost: deps.sandboxHost,
-    });
     const inbound: InboundMessage = {
       conversation,
       author: { surface: SURFACE, userId: event.pubkey, username: null },
       text: event.content,
       sentAt: new Date(event.createdAt * 1000),
       platform: { surface: "buzz" },
+      deliveryMeta: { channelId, threadRoot, eventId: event.id },
     };
 
+    await dispatch(inbound);
+    // Persist the cursor for cross-restart backfill (the client tracks the in-process reconnect cursor).
+    cursorStore.set(Math.max(cursorStore.get(), event.createdAt));
+  };
+
+  const handlers = new SurfaceHandlers();
+  const tracking = new Set<string>();
+  const dispatch = async (input: InboundMessage | ActiveRun) => {
+    const { conversation, deliveryMeta } = input;
+    if (!deliveryMeta || !("threadRoot" in deliveryMeta) || !deliveryMeta.channelId ||
+        deliveryMeta.threadRoot !== conversation.conversationId || conversation.spaceId !== spaceId || conversation.surface !== SURFACE) {
+      if ("initiator" in input) core.discardRecovery(input);
+      logger.warn("Skipping invalid Buzz delivery route");
+      return;
+    }
+    const { channelId, threadRoot, eventId } = deliveryMeta;
+    if ("initiator" in input) {
+      recovering.add(eventId);
+      for (const queued of input.pendingQueue) {
+        if (queued.deliveryMeta && "eventId" in queued.deliveryMeta) recovering.add(queued.deliveryMeta.eventId);
+      }
+    }
+    const session = new BuzzSurfaceSession({
+      client, ownPubkey: selfPubkey, channelId, replyToId: threadRoot,
+      fsHost: deps.fsHost, sandboxHost: deps.sandboxHost,
+    });
     await tracer.startActiveSpan("buzz.message", { attributes: { "buzz.channel_id": channelId, "buzz.relay": relayLabel ?? "" } }, async (span) => {
       const tracker = new BuzzToolProgress(client, channelId, threadRoot);
-      deps.progress?.track(conversation, tracker);
+      const key = conversation.conversationId;
+      const ownsTracker = !tracking.has(key);
+      if (ownsTracker) {
+        tracking.add(key);
+        deps.progress?.track(conversation, tracker);
+      }
       let errorText: string | undefined;
       try {
-        const res = await core.handleInbound(inbound, session);
+        const res = "initiator" in input
+          ? await core.resumeInterrupted(input, session)
+          : await core.handleInbound(input, session);
         if (res.status === "error") {
-          logger.error({ eventId: event.id, message: res.message }, "buzz turn errored");
+          logger.error({ eventId, message: res.message }, "buzz turn errored");
           errorText = `${GENERIC_ERROR}\n(trace: ${span.spanContext().traceId})`;
         } else if (res.status === "completed" && !segmentsToText(res.reply.segments).trim()) {
           // Mirror session.deliver's own drop condition, so we report exactly the replies it swallows.
           errorText = EMPTY_REPLY;
         }
       } catch (err) {
-        logger.error({ err, eventId: event.id }, "buzz turn threw");
+        logger.error({ err, eventId }, "buzz turn threw");
         errorText = `${GENERIC_ERROR}\n(trace: ${span.spanContext().traceId})`;
       } finally {
         await tracker.finalize(errorText).catch(() => {});
-        deps.progress?.untrack(conversation);
+        if (ownsTracker) {
+          tracking.delete(key);
+          deps.progress?.untrack(conversation);
+        }
         span.end();
       }
     });
-    // Persist the cursor for cross-restart backfill (the client tracks the in-process reconnect cursor).
-    cursorStore.set(Math.max(cursorStore.get(), event.createdAt));
   };
 
+  let stopped = false;
   let selfPubkey = "";
   let subscription: { stop: () => void } | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
 
   void (async () => {
     selfPubkey = await client.ownPubkey();
+    if (stopped) return;
     logger.info({ ownPubkey: selfPubkey, npub: safeNpub(selfPubkey), relay: relayLabel }, "buzz identity resolved");
 
     if (displayName) {
@@ -202,7 +242,9 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
     const announcePresence = async () => {
       try { await client.setPresence("online"); } catch (err) { logger.debug({ err, relay: relayLabel }, "buzz presence heartbeat failed"); }
     };
+    if (stopped) return;
     await announcePresence();
+    if (stopped) return;
     heartbeat = setInterval(() => void announcePresence(), PRESENCE_HEARTBEAT_MS);
 
     let cursor = cursorStore.get();
@@ -213,14 +255,32 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
     }
     // Subscribe strictly after the last handled mention (the cursor is inclusive on the relay), so a
     // restart doesn't replay-and-re-answer the boundary mention. In-process reconnect dedups by id.
-    subscription = client.subscribeMentions(cursor + 1, handleEvent);
-  })();
+    const recover = () => {
+      if (stopped) return;
+      try {
+        for (const run of core.listResumableRuns(SURFACE, spaceId)) {
+          void handlers.track(dispatch(run)).catch(err => {
+            core.discardRecovery(run);
+            logger.error({ err, relay: relayLabel }, "Buzz recovery failed");
+          });
+        }
+      } catch (err) {
+        logger.error({ err, relay: relayLabel }, "Could not list Buzz runs");
+      }
+    };
+    if (client.onceReady) client.onceReady(recover);
+    else recover();
+    subscription = client.subscribeMentions(cursor + 1, event => handlers.track(handleEvent(event)));
+  })().catch(err => logger.error({ err, relay: relayLabel }, "Buzz startup failed"));
 
   return {
+    drainHandlers: (timeoutMs: number) => handlers.drainHandlers(timeoutMs),
     stop: () => {
+      if (stopped) return;
+      stopped = true;
       if (heartbeat) clearInterval(heartbeat);
+      if (subscription) void client.setPresence("offline").catch(() => {});
       subscription?.stop();
-      void client.setPresence("offline").catch(() => {});
     },
   };
 }

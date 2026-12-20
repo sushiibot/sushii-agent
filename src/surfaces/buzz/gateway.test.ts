@@ -22,6 +22,11 @@ function fakeCore(inbounds: { inbound: InboundMessage; session: SurfaceSession }
       await session.deliver(fakeReply());
       return { status: "completed", reply: fakeReply() };
     },
+    isDraining: () => false,
+    async drain() {},
+    listResumableRuns: () => [],
+    discardRecovery() {},
+    async resumeInterrupted() { return { status: "interrupted" }; },
     async resume() { return { status: "error", message: "n/a" }; },
     appendSystemNote() {},
     cancel() { return { status: "no-active-turn" }; },
@@ -249,10 +254,8 @@ describe("startBuzzSurface subscription", () => {
   test("a turn error is reported to the channel, never silent", async () => {
     const sends: { channelId: string; content: string; replyToId?: string }[] = [];
     const core: AgentCore = {
+      ...fakeCore([]),
       async handleInbound(): Promise<AgentTurnResult> { return { status: "error", message: "boom" }; },
-      async resume() { return { status: "error", message: "n/a" }; },
-      appendSystemNote() {},
-      cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });
     await tick();
@@ -265,10 +268,8 @@ describe("startBuzzSurface subscription", () => {
   test("a thrown turn is reported to the channel, never silent", async () => {
     const sends: { channelId: string; content: string; replyToId?: string }[] = [];
     const core: AgentCore = {
+      ...fakeCore([]),
       async handleInbound(): Promise<AgentTurnResult> { throw new Error("kaboom"); },
-      async resume() { return { status: "error", message: "n/a" }; },
-      appendSystemNote() {},
-      cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });
     await tick();
@@ -281,10 +282,8 @@ describe("startBuzzSurface subscription", () => {
     const sends: { channelId: string; content: string; replyToId?: string }[] = [];
     const emptyReply: AgentReply = { ...fakeReply(), segments: [{ kind: "text", text: "   " }] };
     const core: AgentCore = {
+      ...fakeCore([]),
       async handleInbound(_inbound, session): Promise<AgentTurnResult> { await session.deliver(emptyReply); return { status: "completed", reply: emptyReply }; },
-      async resume() { return { status: "error", message: "n/a" }; },
-      appendSystemNote() {},
-      cancel() { return { status: "no-active-turn" }; },
     };
     const surface = startBuzzSurface({ core, client: fakeClient([event()], sends), cursor: memCursor(500), serverContext: memServerContext("scanned") });
     await tick();
@@ -305,4 +304,52 @@ describe("startBuzzSurface subscription", () => {
     expect(inbounds).toHaveLength(2); // both turns still handled
     expect(channelsCalls.n).toBe(1); // attempted once, not per-mention
   });
+});
+
+test("Buzz waits for authenticated relay, restores routing and suppresses trigger backfill", async () => {
+  const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
+  const core = fakeCore(inbounds);
+  const sandboxHost = {} as SandboxHost;
+  const sends: { channelId: string; content: string; replyToId?: string }[] = [];
+  const client = fakeClient([], sends);
+  let ready!: () => void;
+  let receive!: (event: BuzzEvent) => void | Promise<void>;
+  let stopped = false;
+  client.onceReady = callback => { ready = callback; };
+  client.subscribeMentions = (_, handler) => { receive = handler; return { stop() { stopped = true; } }; };
+  const author = { surface: "buzz", userId: "user1", username: null };
+  const conversation = { surface: "buzz", spaceId: "relay1", conversationId: "root" };
+  const run = {
+    conversation, deliveryMeta: { channelId: "channel", threadRoot: "root", eventId: "evt1" },
+    initiator: author, owner: author, lastUserAuthor: author, knownUsers: [], authoredText: "help",
+    pendingQueue: [], status: "interrupted" as const, resumeAttempts: 0, startedAt: 1, updatedAt: 1,
+  };
+  const progress: string[] = [];
+  const discarded: string[] = [];
+  core.discardRecovery = run => discarded.push(run.conversation.spaceId);
+  core.listResumableRuns = (surface, spaceId) => {
+    expect([surface, spaceId]).toEqual(["buzz", "relay1"]);
+    return [run, { ...run, conversation: { ...conversation, spaceId: "other" } }];
+  };
+  core.resumeInterrupted = async (_, session) => {
+    expect(session.selfId).toBe("me");
+    expect(session.hosts.sandbox).toBe(sandboxHost);
+    await session.deliver(fakeReply());
+    return { status: "completed", reply: fakeReply() };
+  };
+  const surface = startBuzzSurface({
+    core, client, spaceId: "relay1", sandboxHost, cursor: memCursor(500), serverContext: memServerContext(),
+    progress: { track: () => progress.push("track"), untrack: () => progress.push("untrack") },
+  });
+  await tick();
+  expect(sends).toHaveLength(0);
+  ready();
+  await receive(event());
+  await tick();
+  surface.stop();
+  expect(stopped).toBe(true);
+  expect(inbounds).toHaveLength(0);
+  expect(discarded).toEqual(["other"]);
+  expect(progress).toEqual(["track", "untrack"]);
+  expect(sends).toEqual([{ channelId: "channel", replyToId: "root", content: "hi there" }]);
 });

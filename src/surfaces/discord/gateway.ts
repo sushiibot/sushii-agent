@@ -8,10 +8,12 @@ import {
   type Interaction,
   type Message,
   type ModalSubmitInteraction,
+  type DMChannel,
   type ThreadChannel,
 } from "discord.js";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
-import type { AgentCore, AuthorRef, ChannelRef, ConversationRef, HookBus, InboundMessage, SandboxHost, ToolHosts } from "../../core/contracts.ts";
+import { resolvePrincipal } from "../../orchestration/principals.ts";
+import type { ActiveRun, AgentCore, AuthorRef, ChannelRef, ConversationRef, HookBus, InboundMessage, SandboxHost, ToolHosts } from "../../core/contracts.ts";
 import { conversationKey } from "../../core/contracts.ts";
 import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
 import type { SpaceMemoryStore } from "../../core/contracts.ts";
@@ -22,6 +24,7 @@ import { confirmServerMemory } from "./memoryConfirmation.ts";
 import { config, buildEmojiMap } from "../../config.ts";
 import { autoModGateOpen, chatEntryGateOpen, serverActionsEnabled } from "../../guildConfig.ts";
 import { getLogger } from "../../logger.ts";
+import { SurfaceHandlers } from "../../shutdown.ts";
 import { secrets } from "../../secrets.ts";
 import { getDb } from "../../db/index.ts";
 import { insertMessage, updateMessageContent, softDeleteMessage, deleteOldMessages } from "../../db/messages.ts";
@@ -218,7 +221,64 @@ export interface DiscordSurfaceDeps {
   makeWikiSourceContext: MakeWikiSourceContext;
 }
 
-export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
+/** Re-check membership and channel access before restoring any guild-scoped tools. */
+export async function restoreDiscordSession(
+  { client, memory, sandboxHost }: Pick<DiscordSurfaceDeps, "client" | "memory" | "sandboxHost">,
+  run: ActiveRun,
+) {
+  const { conversation, deliveryMeta: meta, initiator } = run;
+  if (!meta || !("threadId" in meta) || meta.threadId !== conversation.conversationId ||
+      conversation.surface !== SURFACE || initiator.surface !== SURFACE) return;
+  const thread = await client.channels.fetch(meta.threadId);
+  if (!thread || thread.id !== meta.threadId) return;
+  const guildId = conversation.spaceId;
+  let hosts: ToolHosts;
+  if (meta.kind === "dm") {
+    if (thread.type !== ChannelType.DM || thread.partial || guildId !== "dm" || !conversation.isPrivate ||
+        meta.channelId !== thread.id || thread.recipientId !== initiator.userId ||
+        !resolvePrincipal(SURFACE, initiator.userId)?.isOwner) return;
+    hosts = { sandbox: sandboxHost };
+  } else {
+    const cfg = config.guildConfig[guildId];
+    if (!cfg || meta.guildId !== guildId || !thread.isThread() || thread.guildId !== guildId ||
+        !thread.viewable || !thread.sendable || conversation.isPrivate ||
+        (meta.channelId !== thread.id && meta.channelId !== thread.parentId)) return;
+    const member = await thread.guild.members.fetch(initiator.userId);
+    if (!member.roles.cache.hasAny(...cfg.allowedRoles) || !thread.permissionsFor(member)?.has("ViewChannel")) return;
+    if (thread.type === ChannelType.PrivateThread && !thread.permissionsFor(member)?.has("ManageThreads")) {
+      await thread.members.fetch(initiator.userId);
+    }
+    const source = meta.channelId === thread.id ? thread : thread.parent;
+    const message = meta.triggerMessageId && source && "messages" in source
+      ? await source.messages.fetch(meta.triggerMessageId).catch(() => null) : null;
+    hosts = buildHosts(client, guildId, {
+      thread, sandboxHost, requester: { id: member.id, username: member.user.username },
+      source: message?.author.id === initiator.userId ? { message, memory } : undefined,
+    });
+  }
+  const tracker = new ToolProgressTracker(thread);
+  const session = new DiscordSurfaceSession({
+    client, thread, guildId, hosts, toolTracker: tracker, channel: meta.channelRef, threadChannelId: thread.id,
+    emojiMap: buildEmojiMap(config.guildConfig[guildId]?.emojis ?? []), attachFeedback: meta.kind === "guild",
+    behavior: meta.kind === "guild" ? behaviorFor(guildId) : undefined,
+  });
+  return { thread, tracker, session };
+}
+
+async function recoverDiscordSession(deps: DiscordSurfaceDeps, run: ActiveRun) {
+  try {
+    return await restoreDiscordSession(deps, run);
+  } catch (err) {
+    const { status, code } = err as { status?: number; code?: string };
+    if (status !== 429 && !(status && status >= 500) && code !== "ECONNRESET" && code !== "ETIMEDOUT") throw err;
+    await Bun.sleep(250);
+    return restoreDiscordSession(deps, run);
+  }
+}
+
+export function startDiscordSurface(deps: DiscordSurfaceDeps) {
+  const handlers = new SurfaceHandlers();
+  const timers: ReturnType<typeof setInterval>[] = [];
   const { client, core, store, memory, hookBus, makeWikiSourceContext } = deps;
   // One ToolProgressTracker per active conversation. The onToolsDispatched hook and the session
   // that renders the reply share the same instance; the gateway finalizes + removes it when the
@@ -259,14 +319,14 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
    *  does not: pending persistence, the cancelled note, the error reply, and tracker teardown. */
   async function runThroughCore(
     conversation: ConversationRef,
-    thread: ThreadChannel,
+    thread: ThreadChannel | DMChannel,
     tracker: ToolProgressTracker,
     span: Span,
     run: () => Promise<Awaited<ReturnType<AgentCore["handleInbound"]>>>,
   ): Promise<void> {
     const key = conversationKey(conversation);
-    const alreadyActive = trackers.has(key);
-    if (!alreadyActive) trackers.set(key, tracker);
+    const ownsTracker = !trackers.has(key);
+    if (ownsTracker) trackers.set(key, tracker);
     let res: Awaited<ReturnType<AgentCore["handleInbound"]>> | undefined;
     try {
       res = await run();
@@ -290,15 +350,16 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       const traceId = span.spanContext().traceId;
       await thread.send(`An error occurred while processing your request.\n-# trace: ${traceId}`).catch(() => {});
     } finally {
-      if (res?.status !== "queued" && !alreadyActive) {
-        await trackers.get(key)?.finalize(res?.status === "cancelled").catch(() => {});
+      if (ownsTracker) {
         trackers.delete(key);
+        await tracker.finalize(res?.status === "cancelled").catch(() => {});
       }
     }
   }
 
   // ── MessageCreate ────────────────────────────────────────────────────────────
-  client.on(Events.MessageCreate, async (message: Message) => {
+  client.on(Events.MessageCreate, message => handlers.track(handleMessage(message)));
+  async function handleMessage(message: Message) {
     if (!message.guildId) return;
     const guildConfig = config.guildConfig[message.guildId];
     if (!guildConfig) return;
@@ -316,8 +377,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         logger.debug({ guildId: message.guildId, channelId: message.channelId }, "auto-mod trigger suppressed by cooldown");
         return;
       }
-      void handleAutoModTrigger(message, message.guildId, emojiMap);
-      return;
+      return handleAutoModTrigger(message, message.guildId, emojiMap);
     }
 
     // Conversational entry gate: guild configured (checked above) + mention/reply + sender holds an
@@ -445,6 +505,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
           client,
           thread,
           guildId,
+          triggerMessageId: message.id,
           emojiMap,
           hosts,
           toolTracker: tracker,
@@ -459,6 +520,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
           conversation,
           author,
           text: turnText,
+          deliveryMeta: session.deliveryMeta,
           attachments: images.map((url) => ({ kind: "image", url, source: { conversationId: message.channelId, messageId: message.id } })),
           authoredText: message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim(),
           sentAt: message.createdAt,
@@ -486,14 +548,14 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         span.end();
       }
     });
-  });
+  }
 
   // ── Auto-mod trigger ──────────────────────────────────────────────────────────
   async function handleAutoModTrigger(message: Message, guildId: string, emojiMap: Record<string, string>): Promise<void> {
     const guildConfig = config.guildConfig[guildId];
     const modRoleId = guildConfig.modRoleId;
     const alertsChannelId = guildConfig.alertsChannelId;
-    if (!modRoleId || !alertsChannelId) return;
+    if (core.isDraining() || !modRoleId || !alertsChannelId) return;
 
     try {
       const alertsChannel = await client.channels.fetch(alertsChannelId);
@@ -505,11 +567,16 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         ? (message.channel as { name: string }).name
         : message.channelId;
       const triggerMessageLink = `https://discord.com/channels/${guildId}/${message.channelId}/${message.id}`;
+      if (core.isDraining()) return;
       const anchor = await alertsChannel.send({
         components: [buildTextDisplayContainer(`🔍 Auto-mod investigating an incident in <#${message.channelId}> — [triggering message](${triggerMessageLink})...`)],
         flags: MessageFlags.IsComponentsV2 | MessageFlags.SuppressEmbeds,
         allowedMentions: { parse: [] },
       });
+      if (core.isDraining()) {
+        await anchor.delete().catch(() => {});
+        return;
+      }
       const thread = await anchor.startThread({ name: "auto-mod investigation" });
 
       let repliedToUserId: string | undefined;
@@ -593,7 +660,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   // ── InteractionCreate ─────────────────────────────────────────────────────────
   client.on(Events.InteractionCreate, async (interaction) => {
     try {
-      await handleInteraction(interaction);
+      await handlers.track(handleInteraction(interaction));
     } catch (err) {
       logger.error({ err, interactionId: interaction.id }, "interaction handler failed");
     }
@@ -640,8 +707,8 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   async function handleStopButton(interaction: ButtonInteraction): Promise<void> {
     const threadId = interaction.customId.slice(STOP_BTN_PREFIX.length);
     const guildId = interaction.guildId;
-    if (!guildId) return;
-    const conversation: ConversationRef = { surface: SURFACE, spaceId: guildId, conversationId: threadId };
+    if (!guildId && interaction.channelId !== threadId) return;
+    const conversation: ConversationRef = { surface: SURFACE, spaceId: guildId ?? "dm", conversationId: threadId };
     const by: AuthorRef = { surface: SURFACE, userId: interaction.user.id, username: interaction.user.username };
     const outcome = core.cancel(conversation, by);
     if (outcome.status === "no-active-turn") {
@@ -757,22 +824,53 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
   client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => handleScreeningAuditEntry(client, entry, guild));
   client.on(Events.AutoModerationActionExecution, (execution) => handleScreeningAutomod(client, execution));
 
+  async function recoverTurns() {
+    await Promise.all(core.listResumableRuns(SURFACE).map(async run => {
+      const { conversation } = run;
+      try {
+        const restored = await recoverDiscordSession(deps, run);
+        if (!restored) {
+          logger.warn({ threadId: conversation.conversationId }, "Discord recovery route is no longer accessible");
+          core.discardRecovery(run);
+          return;
+        }
+        const { session, thread, tracker } = restored;
+        try {
+          await withInteractionSpan("discord.resume", { "discord.thread_id": thread.id }, span =>
+            runThroughCore(conversation, thread, tracker, span, () => core.resumeInterrupted(run, session)));
+        } finally {
+          dropUnsubmittedDraft(session.hosts);
+        }
+      } catch (err) {
+        core.discardRecovery(run);
+        logger.error({ err, threadId: conversation.conversationId }, "Discord recovery failed");
+      }
+    }));
+  }
+
   client.once(Events.ClientReady, async (c) => {
     logger.info({ tag: c.user.tag, messageContentRequested: c.options.intents.has(GatewayIntentBits.MessageContent) }, "Logged in");
     logger.info({ guilds: Object.keys(config.guildConfig) }, "Watching guilds");
+    void handlers.track(recoverTurns()).catch(err => logger.error({ err }, "Could not list Discord runs"));
     if (config.discordMessageContent) startDreams(getDb(), c, memory);
     await registerWikiSyncCommands(c).catch((err) => logger.error({ err }, "failed to register wiki-sync commands"));
     await announceInterruptedApprovals(serverActionsDeps, interruptedApprovals);
     await sweepExpiredApprovals(serverActionsDeps);
-    setInterval(() => void sweepExpiredApprovals(serverActionsDeps), APPROVAL_SWEEP_INTERVAL_MS);
+    if (!core.isDraining()) timers.push(setInterval(() => void sweepExpiredApprovals(serverActionsDeps), APPROVAL_SWEEP_INTERVAL_MS));
   });
 
   // Startup cleanup schedules (ported from the old startBot()).
   deleteOldMessages();
-  setInterval(deleteOldMessages, 24 * 60 * 60 * 1000);
+  timers.push(setInterval(deleteOldMessages, 24 * 60 * 60 * 1000));
   // Database-wide retention runs before serving traffic and hourly in initDb().
   deleteStalePendingQuestions(24 * 60 * 60 * 1000);
-  setInterval(() => deleteStalePendingQuestions(24 * 60 * 60 * 1000), 60 * 60 * 1000);
+  timers.push(setInterval(() => deleteStalePendingQuestions(24 * 60 * 60 * 1000), 60 * 60 * 1000));
+  return {
+    drainHandlers(timeoutMs: number) {
+      for (const timer of timers) clearInterval(timer);
+      return handlers.drainHandlers(timeoutMs);
+    },
+  };
 }
 
 // Helpers reused by the ask-button resume path.

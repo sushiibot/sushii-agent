@@ -55,7 +55,7 @@ const DEFAULT_CONTEXT_RATIO = 0.85;
 const MAX_PARALLEL_TOOLS = 4;
 const MODEL_TIMEOUT_MS = 120_000;
 
-const MAX_ACTIVE_EPHEMERAL_IMAGES = 6;
+export const MAX_ACTIVE_EPHEMERAL_IMAGES = 6;
 
 export interface LoopDeps {
   model: LanguageModelProvider;
@@ -83,7 +83,10 @@ export interface LoopRunContext {
   isCancelled: () => boolean;
   abortSignal?: AbortSignal;
   /** Persist complete call/result pairs before the next provider request can fail. */
-  checkpoint?: (messages: ModelMessage[], resetRequested: boolean) => void;
+  checkpoint?: (messages: ModelMessage[], resetRequested: boolean, owner: AuthorRef | null) => void;
+  onReset?: () => void;
+  /** Write paired placeholders before execution and replace them as results arrive. */
+  checkpointPartialBatch?: boolean;
   /** Route later messages to a new turn once no further tool steps are possible. */
   onWrapUp?: () => void;
   onInterim?: (reply: AgentReply) => Promise<void>;
@@ -96,8 +99,7 @@ export interface LoopResult {
   owner: AuthorRef | null;
   pending?: PendingInteraction;
   cancelled: boolean;
-  /** A tool (reset_conversation) asked to clear this conversation's history; agentCore honors it
-   *  after the turn by persisting an empty history instead of `messages`. */
+  /** History excludes the reset batch and everything before it. Clear frozen context too. */
   resetRequested?: boolean;
 }
 
@@ -249,7 +251,19 @@ async function runTurn(
     });
   };
   attachImages(ctx.triggerImages, "trigger");
-  const historyOut = () => messages.filter((m) => !ephemeral.has(m));
+  // Keep the live prompt intact for the reset acknowledgement. Durable history starts
+  // after the reset batch, so later user input and tool pairs survive a restart.
+  let resetThrough = 0;
+  const durableMessages = () => messages.filter(m => !ephemeral.has(m));
+  const historyOut = (partialBatch?: ModelMessage) => {
+    const history = durableMessages();
+    if (partialBatch) history.push(partialBatch);
+    return resetThrough ? history.slice(resetThrough) : history;
+  };
+  const finalHistory = () => {
+    const history = historyOut();
+    return resetThrough && history.length === 1 && history[0].role === "assistant" ? [] : history;
+  };
   const accumulateUsage = (u: Awaited<ReturnType<typeof generateText>>["usage"] | undefined) => {
     if (!u) return;
     totalInputTokens += u.inputTokens ?? 0;
@@ -284,12 +298,17 @@ async function runTurn(
   let resetRequested = false;
   const cancelledResult = (): LoopResult => ({
     reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: true },
-    messages: historyOut(),
+    messages: finalHistory(),
     owner,
     cancelled: true,
     resetRequested,
   });
-  const resetSink: ResetSink = { request: () => { resetRequested = true; } };
+  const resetSink: ResetSink = { request: () => {
+    resetRequested = true;
+    // The assistant calls are already in history. Their one paired tool message comes next.
+    resetThrough = durableMessages().length + 1;
+    ctx.onReset?.();
+  } };
   const novelUsers: AuthorRef[] = [];
   const knownUsersSink: KnownUsersSink = {
     add: (userId, names) => {
@@ -367,24 +386,36 @@ async function runTurn(
     const timeoutCalls = toolCalls.filter((c) => c.toolName === "timeout_member");
     const otherCalls = toolCalls.filter((c) => c.toolName !== "timeout_member");
     const resultByCallId = new Map<string, string>();
+    const results = () => toolCalls.map(call => {
+      const value = resultByCallId.get(call.toolCallId) ??
+        "Interrupted before the result was recorded. Verify the outcome before retrying.";
+      return {
+        type: "tool-result" as const, toolCallId: call.toolCallId, toolName: call.toolName,
+        output: { type: "text" as const, value: boundedToolOutput(value, outputBudget) },
+      };
+    });
+
+    // An action may take effect before its promise settles, including a single-tool batch.
+    const checkpointBatch = () => {
+      if (!ctx.checkpointPartialBatch) return;
+      ctx.checkpoint?.(historyOut({ role: "tool", content: results() }), resetRequested, owner);
+    };
+    checkpointBatch();
     for (const group of [timeoutCalls, otherCalls]) {
       // Preserve draft order even if policy checks resolve out of order.
       const width = group.some(c => c.toolName === "dispatch_local_task" || c.toolName === "memory" ||
         c.toolName === "sandbox_agent" || toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
         ? 1 : MAX_PARALLEL_TOOLS;
       for (let i = 0; i < group.length; i += width) {
-        const results = await Promise.all(group.slice(i, i + width).map(runOne));
-        for (const { call, value } of results) resultByCallId.set(call.toolCallId, value);
+        await Promise.all(group.slice(i, i + width).map(async call => {
+          const { value } = await runOne(call);
+          resultByCallId.set(call.toolCallId, value);
+          if (resultByCallId.size < toolCalls.length) checkpointBatch();
+        }));
       }
     }
 
-    const parts: { type: "tool-result"; toolCallId: string; toolName: string; output: { type: "text"; value: string } }[] = toolCalls.map((call) => ({
-      type: "tool-result",
-      toolCallId: call.toolCallId,
-      toolName: call.toolName,
-      output: { type: "text", value: boundedToolOutput(resultByCallId.get(call.toolCallId)!, outputBudget) },
-    }));
-
+    const parts = results();
     // A pausing tool (ask_question) must be called alone.
     if (paused.length > 0 && toolCalls.length === 1) {
       return { toolMessage: { role: "tool", content: parts }, pending: paused[0].pending };
@@ -415,6 +446,9 @@ async function runTurn(
       attachImages(queued.images, "trigger");
     }
 
+    // Commit the injected users and their ownership change with removal from the durable
+    // queue before awaiting another provider call.
+    if (batch.length) ctx.checkpoint?.(historyOut(), resetRequested, owner);
     return batch.length > 0;
   };
 
@@ -524,7 +558,7 @@ async function runTurn(
           segments: toReplySegments(displayText), usage: usage(), toolTrace: usedTools, cancelled: false,
           ...(truncated ? { stoppedEarly: "length" as const } : {}),
         },
-        messages: historyOut(),
+        messages: finalHistory(),
         owner,
         cancelled: false,
         resetRequested,
@@ -562,14 +596,14 @@ async function runTurn(
     messages.push(...result.response.messages.filter((m) => m.role === "assistant"));
     const { toolMessage, pending } = await dispatchTools(toolCalls);
     messages.push(toolMessage);
-    ctx.checkpoint?.(historyOut(), resetRequested);
+    ctx.checkpoint?.(historyOut(), resetRequested, owner);
     if (ctx.isCancelled()) return cancelledResult();
 
     if (pending) {
       return {
         resetRequested,
         reply: { segments: [], usage: usage(), toolTrace: usedTools, cancelled: false },
-        messages: historyOut(),
+        messages: finalHistory(),
         owner,
         pending,
         cancelled: false,
@@ -635,7 +669,7 @@ async function runTurn(
   const forcedText = `${finalText}\n\n${buildLimitNote(stopReason)}`;
   return {
     reply: { segments: toReplySegments(forcedText), usage: usage(), toolTrace: usedTools, stoppedEarly: stopReason, cancelled: false },
-    messages: historyOut(),
+    messages: finalHistory(),
     owner,
     cancelled: false,
     resetRequested,

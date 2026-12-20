@@ -115,6 +115,7 @@ export function registerDiscordHooks(bus: HookBus, deps: RegisterDiscordHooksDep
   const stopTypingFor = (conversation: ConversationRef) => stopTyping(conversationKey(conversation));
   bus.on("onTurnEnd", (ctx) => stopTypingFor(ctx.conversation));
   bus.on("onTurnError", ({ conversation }) => stopTypingFor(conversation));
+  bus.on("onInterrupted", ({ conversation }) => stopTypingFor(conversation));
   bus.on("onCancelled", ({ conversation }) => stopTypingFor(conversation));
   bus.on("onPaused", ({ conversation }) => stopTypingFor(conversation));
 

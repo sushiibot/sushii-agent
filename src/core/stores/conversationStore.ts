@@ -1,3 +1,4 @@
+import { SqliteActiveRunStore } from "../../db/activeRuns.ts";
 import { CONTENT_RETENTION_MS } from "../../db/retention.ts";
 import type { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -17,7 +18,10 @@ function ormFor(db: Database) {
 export class SqliteConversationStore implements ConversationStore {
   // Retain the original lifetime across an in-flight turn, even if cleanup deletes its row.
   private readonly loadedAt = new WeakMap<ConversationRef, number>();
-  constructor(private readonly db: Database) {}
+  readonly activeRuns: SqliteActiveRunStore;
+  constructor(private readonly db: Database) {
+    this.activeRuns = new SqliteActiveRunStore(db);
+  }
 
   load(ref: ConversationRef): ConversationData {
     this.deleteStale(CONTENT_RETENTION_MS);

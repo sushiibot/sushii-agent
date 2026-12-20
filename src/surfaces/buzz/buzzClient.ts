@@ -51,6 +51,8 @@ const KIND_DM_CREATED = 41001; // a new DM channel was opened with us — global
 export interface BuzzClient {
   /** The agent's own hex pubkey (derived offline from the key). */
   ownPubkey(): Promise<string>;
+  /** Fires once the relay is authenticated. In-memory clients are ready immediately. */
+  onceReady?(fn: () => void): void;
   /** Publish the bot's kind:0 profile display name. */
   setProfile(displayName: string): Promise<void>;
   /** Publish a presence update (kind:20001). TTL on the relay is 180s — refresh faster than that. */
@@ -113,6 +115,13 @@ export class NostrBuzzClient implements BuzzClient {
     this.avatarUrl = env.avatarUrl?.trim() || null;
   }
 
+  private readyCallback?: () => void;
+
+  onceReady(fn: () => void) {
+    if (this.connection().isReady()) fn();
+    else this.readyCallback = fn;
+  }
+
   private connection(): NostrRelayConnection {
     if (!this.conn) {
       // On every (re)connect: (re)announce profile + presence, and (re)subscribe to mentions. Both
@@ -120,6 +129,9 @@ export class NostrBuzzClient implements BuzzClient {
       const onReady = () => {
         if (this.lastProfile) void this.conn?.publish(profileEvent(this.lastProfile, this.authTag, this.avatarUrl)).catch((err) => logger.debug({ err, relay: this.relayLabel }, "buzz reconnect profile re-announce failed"));
         if (this.lastPresence) void this.conn?.publish(presenceEvent(this.lastPresence)).catch((err) => logger.debug({ err, relay: this.relayLabel }, "buzz reconnect presence re-announce failed"));
+        const ready = this.readyCallback;
+        this.readyCallback = undefined;
+        ready?.();
         void this.resubscribe();
       };
       this.conn = new NostrRelayConnection(this.wsUrl, this.sk, this.authTag, this.relayLabel, onReady);
@@ -202,7 +214,13 @@ export class NostrBuzzClient implements BuzzClient {
     this.latestSeen = Math.max(this.latestSeen, sinceTs);
     this.mentionHandler = onEvent;
     const conn = this.connection(); // starts the socket; resubscribe() runs from the onReady hook
-    return { stop: () => conn.close() };
+    if (conn.isReady()) void this.resubscribe();
+    return { stop: () => {
+      this.mentionHandler = null;
+      this.readyCallback = undefined;
+      if (this.resyncTimer) clearTimeout(this.resyncTimer);
+      conn.close();
+    } };
   }
 
   async send(channelId: string, content: string, replyToId?: string): Promise<BuzzSendResult> {

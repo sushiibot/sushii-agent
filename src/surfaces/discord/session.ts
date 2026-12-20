@@ -7,12 +7,14 @@ import {
   TextDisplayBuilder,
   type Client,
   type MessageCreateOptions,
+  type DMChannel,
   type ThreadChannel,
 } from "discord.js";
 import type {
   AgentReply,
   ChannelRef,
   ConversationRef,
+  DeliveryMeta,
   PendingInteraction,
   ReplySegment,
   SurfaceCapabilities,
@@ -46,8 +48,9 @@ function segmentsToText(segments: ReplySegment[], renderer: DiscordPlatformRende
 
 export interface DiscordSurfaceSessionOptions {
   client: Client<true>;
-  thread: ThreadChannel;
+  thread: ThreadChannel | DMChannel;
   guildId: string;
+  triggerMessageId?: string;
   emojiMap?: Record<string, string>;
   hosts: ToolHosts;
   toolTracker?: ToolProgressTracker;
@@ -63,14 +66,15 @@ export interface DiscordSurfaceSessionOptions {
 }
 
 export class DiscordSurfaceSession implements SurfaceSession {
-  readonly capabilities = DISCORD_CAPABILITIES;
+  readonly capabilities: SurfaceCapabilities;
+  readonly deliveryMeta: DeliveryMeta;
   readonly renderer = new DiscordPlatformRenderer();
   readonly selfId: string;
   readonly selfName: string;
   readonly hosts: ToolHosts;
 
   private cancelled = false;
-  private readonly thread: ThreadChannel;
+  private readonly thread: ThreadChannel | DMChannel;
   private readonly guildId: string;
   private readonly emojiMap?: Record<string, string>;
   private readonly toolTracker?: ToolProgressTracker;
@@ -81,6 +85,13 @@ export class DiscordSurfaceSession implements SurfaceSession {
     this.selfId = opts.client.user.id;
     this.selfName = opts.client.user.username;
     this.thread = opts.thread;
+    const dm = opts.guildId === "dm";
+    this.capabilities = dm ? { ...DISCORD_CAPABILITIES, interactiveChoices: false, threads: false } : DISCORD_CAPABILITIES;
+    this.deliveryMeta = {
+      kind: dm ? "dm" : "guild", guildId: dm ? undefined : opts.guildId,
+      channelId: opts.channel?.id ?? opts.thread.id, threadId: opts.thread.id,
+      channelRef: opts.channel, triggerMessageId: opts.triggerMessageId,
+    };
     this.guildId = opts.guildId;
     this.emojiMap = opts.emojiMap;
     this.hosts = opts.hosts;

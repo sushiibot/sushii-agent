@@ -1,3 +1,4 @@
+import { purgeStaleActiveRuns } from "./activeRuns.ts";
 import type { Database } from "bun:sqlite";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -28,6 +29,7 @@ export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = 
     purgeMessageCache(db, now, maxAgeMs);
     purgeScreening(db, now, maxAgeMs);
     db.run("UPDATE screening_verdicts SET judged = NULL WHERE flagged = 0 AND judged IS NOT NULL");
+    purgeStaleActiveRuns(db, now);
     db.run("DELETE FROM conversations WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM local_tasks WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM pending_questions WHERE created_at <= ?", [now - DAY_MS]);

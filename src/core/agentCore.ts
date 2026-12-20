@@ -1,6 +1,7 @@
 import { lastUserStamp, stampUserText } from "./turnStamp.ts";
 import { generateText } from "ai";
 import type {
+  ActiveRun,
   AgentCore,
   AgentCoreDeps,
   AgentTurnResult,
@@ -15,9 +16,8 @@ import type {
   ToolContext,
   ToolHosts,
   TurnEndContext,
-  TurnResumption,
 } from "./contracts.ts";
-import { conversationKey, type ConversationData } from "./contracts.ts";
+import { conversationKey, MAX_RESUME_ATTEMPTS, type ConversationData } from "./contracts.ts";
 import { isAuthorized, isPersonalSpace, spaceKey } from "../orchestration/authz.ts";
 import { moderationEnabled } from "../guildConfig.ts";
 import { principalAliasUserIds, resolvePrincipal } from "../orchestration/principals.ts";
@@ -25,7 +25,7 @@ import { buildUserNote, formatResumptionAsUserTurn } from "./prompt.ts";
 import { assembleSystemPrompt } from "./systemPrompt.ts";
 import { notebookKey, NOTE_POLICY, recallNotebook, RecentRecall, type Notebook } from "./memory/notebook.ts";
 import { getLogger } from "../logger.ts";
-import { fireHook, runLoop } from "./loop.ts";
+import { fireHook, MAX_ACTIVE_EPHEMERAL_IMAGES, runLoop } from "./loop.ts";
 
 /** The per-turn tool context every tool execution starts from (the loop adds owner, turnId and sinks). */
 export function buildToolContextBase(input: {
@@ -51,7 +51,7 @@ function sameAuthor(a: AuthorRef, b: AuthorRef): boolean {
   return a.surface === b.surface && a.userId === b.userId;
 }
 
-/** Per-conversation runtime bookkeeping — never persisted. `initiator` gates `cancel()`; `owner`
+/** Per-conversation runtime bookkeeping. Only the resumable subset is persisted. `initiator` gates `cancel()`; `owner`
  *  is the tool-facing identity, permanently nulled by mid-loop tainting (C-§3). Keeping the two
  *  separate means a tainted turn is still stoppable by whoever actually started it. */
 interface ActiveTurn {
@@ -63,6 +63,9 @@ interface ActiveTurn {
   triggerImages?: string[];
   serverScan?: boolean;
   closing?: boolean;
+  interrupted?: boolean;
+  emptyReset?: boolean;
+  run?: ActiveRun;
   settled: ReturnType<typeof Promise.withResolvers<void>>;
   queue: InboundMessage[];
   /** Last participant whose message was actually consumed. */
@@ -90,11 +93,34 @@ function modelInput(inbound: InboundMessage): string {
   return `Reply target (quoted data): ${quote}\n\n${inbound.text}`;
 }
 
+const RESUME_NOTE = "The bot restarted mid-turn. Continue from the saved conversation and tool results. Do not repeat completed actions. Verify any uncertain side effects before retrying. The previous sandbox_agent session was reset.";
+
+async function waitUntilSettled(done: Promise<unknown>, ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([done, new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createAgentCore(deps: AgentCoreDeps): AgentCore {
+  const runs = deps.store.activeRuns;
+  let draining = false;
   const recentRecall = new RecentRecall();
   const activeTurns = new Map<string, ActiveTurn>();
+  // Retain the live message objects for the surface's undelivered hook if route lookup fails.
+  const pendingRecovery = new Map<string, { run: ActiveRun; arrivals: InboundMessage[] }>();
   const toModel = (model: AgentCoreDeps["model"]) => model as unknown as Parameters<typeof generateText>[0]["model"];
   const limits = deps.limits ?? { maxIterations: 30, contextRatio: 0.85 };
+
+  function snapshot(turn: ActiveTurn, run: ActiveRun): ActiveRun {
+    return {
+      ...run, triggerImages: turn.triggerImages, owner: turn.owner, knownUsers: [...turn.knownUsers.values()],
+      pendingQueue: turn.queue, authoredText: turn.authoredText, lastUserAuthor: turn.lastUserAuthor,
+      status: turn.interrupted ? "interrupted" : "running", updatedAt: Date.now(),
+    };
+  }
 
   function drainQueue(turn: ActiveTurn) {
     return () => {
@@ -109,7 +135,9 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       // consume event (it was never queued), so it gets no reaction, matching the old path.
       return batch.map((inbound) => {
         fireHook(deps.hooks, "onConsumed", { conversation: inbound.conversation, inbound });
-        return { author: inbound.author, text: modelInput(inbound), images: triggerImages(inbound), sentAt: inbound.sentAt };
+        const images = triggerImages(inbound);
+        if (images.length) turn.triggerImages = [...(turn.triggerImages ?? []), ...images].slice(-MAX_ACTIVE_EPHEMERAL_IMAGES);
+        return { author: inbound.author, text: modelInput(inbound), images, sentAt: inbound.sentAt };
       });
     };
   }
@@ -118,38 +146,55 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     conversation: ConversationRef,
     turn: ActiveTurn,
     session: SurfaceSession,
-    firstUserText: string,
-    initialMentions: AuthorRef[] | undefined,
+    first: InboundMessage | undefined,
     autoMod: boolean,
-    sentAt?: Date,
   ): Promise<AgentTurnResult> {
     const data = deps.store.load(conversation);
+    const pc = session.promptContext?.() ?? {};
+    const initialThreadContext = data.initialThreadContext ?? pc.threadContext ?? null;
     let messages = [...data.messages];
+    const checkpoint = (history: typeof messages, reset: boolean, owner: AuthorRef | null, initial = false) => {
+      turn.owner = owner;
+      turn.emptyReset = reset && !history.length;
+      const save = () => deps.store.save(conversation, {
+        messages: history, initialThreadContext: reset ? "" : initialThreadContext,
+      });
+      const run = turn.run;
+      if (!runs || !run) return save();
+      runs.transaction(() => {
+        save();
+        const current = snapshot(turn, run);
+        if (initial) runs.upsertActiveRun(current);
+        else runs.updateActiveRunCheckpoint(current);
+      });
+    };
 
-    // Compaction runs on the persisted history BEFORE the new user turn is appended (fold old,
-    // then continue). No-op unless a Compactor is wired. Persisted immediately so the fold is
-    // durable and the prompt prefix stays stable until the next fold.
-    if (deps.compactor) {
-      const outcome = await deps.compactor.maybeCompact({ messages, contextLimit: deps.model.contextLimit });
+    if (first) {
+      for (const author of first.mentionedUsers ?? []) turn.knownUsers.set(author.userId, author);
+      if (first.mentionedUsers?.length) messages.push({ role: "system", content: buildUserNote(first.mentionedUsers) });
+      messages.push({ role: "user", content: stampUserText(modelInput(first), first.sentAt ?? new Date(), lastUserStamp(messages)) });
+    } else if (!messages.length && !turn.queue.length) {
+      // A crash between clearing history and ending the turn leaves nothing to replay.
+      if (data.initialThreadContext === "") return { status: "interrupted" };
+      // Never reconstruct an expired privileged request from metadata.
+      throw new Error("Missing conversation checkpoint");
+    }
+
+    // Save before the first await, even if the summarizer hangs or shutdown has already begun.
+    if (turn.run) checkpoint(messages, false, turn.owner, true);
+    if (turn.interrupted) return { status: "interrupted" };
+    if (first && deps.compactor) {
+      const outcome = await deps.compactor.maybeCompact({ messages: data.messages, contextLimit: deps.model.contextLimit });
+      if (turn.interrupted) return { status: "interrupted" };
       if (outcome.compacted) {
-        messages = outcome.messages;
-        deps.store.save(conversation, { messages, initialThreadContext: data.initialThreadContext ?? null });
+        messages = [...outcome.messages, ...messages.slice(data.messages.length)];
+        checkpoint(messages, false, turn.owner);
       }
     }
-
-    for (const author of initialMentions ?? []) {
-      if (!turn.knownUsers.has(author.userId)) turn.knownUsers.set(author.userId, author);
-    }
-    if (initialMentions?.length) {
-      messages.push({ role: "system", content: buildUserNote(initialMentions) });
-    }
-    messages.push({ role: "user", content: stampUserText(firstUserText, sentAt ?? new Date(), lastUserStamp(messages)) });
 
     // C8: core owns slot ORDER; the surface fills per-turn content via promptContext(). The
     // triggering-user section is suppressed for the autonomous auto-mod driver — it has no
     // requesting user, matching the old dispatch.ts path that passed no triggeringUser.
-    const pc = session.promptContext?.() ?? {};
-
     const isPrivate = conversation.isPrivate ?? isPersonalSpace(spaceKey(conversation.surface, conversation.spaceId));
     // Resolve the initiator's cross-platform principal once — reused for owner-DM tool gating and, in
     // a private DM, for the unified/read-aliased memory identity.
@@ -220,13 +265,6 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     toolContextBase.autoMod = autoMod;
     toolContextBase.notebook = notebook;
-    const checkpoint = (history: typeof messages, reset: boolean) => {
-      deps.store.save(conversation, reset
-        // Empty string freezes an empty prefix so the next turn cannot refetch pre-reset history.
-        ? { messages: [], initialThreadContext: "" }
-        : { messages: history, initialThreadContext: data.initialThreadContext ?? pc.threadContext ?? null });
-    };
-
     const result = await runLoop(messages, {
       model: deps.model,
       toModel,
@@ -240,12 +278,17 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       owner: turn.owner,
       knownUsers: turn.knownUsers,
       toolContextBase,
-      systemPrompt,
-      threadContext: pc.threadContext,
+      systemPrompt: first ? systemPrompt : systemPrompt + "\n\n" + RESUME_NOTE,
+      threadContext: initialThreadContext ?? undefined,
       triggerImages: turn.triggerImages,
       memoryBlock,
       dequeue: drainQueue(turn),
       checkpoint,
+      checkpointPartialBatch: !!turn.run,
+      onReset: () => {
+        turn.notes = [];
+        turn.triggerImages = [];
+      },
       onWrapUp: () => { turn.closing = true; },
       abortSignal: turn.controller.signal,
       isCancelled: () => turn.controller.signal.aborted || !!session.isCancelled?.(),
@@ -260,8 +303,10 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
 
     turn.owner = result.owner;
     turn.closing = true;
-    checkpoint(result.messages, !!result.resetRequested);
-    if (result.resetRequested) turn.notes = [];
+    if (turn.interrupted) return { status: "interrupted" };
+    // Leave the last user/tool checkpoint resumable if the process dies in delivery.
+    const saveFinal = () => checkpoint(result.messages, !!result.resetRequested, result.owner);
+    if (!turn.run || result.cancelled || result.pending) saveFinal();
 
     if (result.cancelled) {
       fireHook(deps.hooks, "onCancelled", { conversation });
@@ -276,7 +321,14 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
     }
 
     if (turn.serverScan) return { status: "completed", reply: result.reply };
-    await session.deliver(result.reply);
+    try {
+      await session.deliver(result.reply);
+    } catch (err) {
+      // A multi-part answer may already be visible. Keep it in history on delivery failure.
+      if (turn.run && !turn.interrupted) saveFinal();
+      throw err;
+    }
+    if (turn.run) saveFinal();
     if (notebook) recentRecall.record(recallId, notebook, result.resetRequested);
 
     const lastAuthorPrincipal = resolvePrincipal(conversation.surface, turn.lastUserAuthor.userId);
@@ -313,88 +365,190 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
   /** Flush outstanding notes before a follow-up loads this conversation. */
   function endTurn(key: string, conversation: ConversationRef, turn: ActiveTurn): void {
     activeTurns.delete(key);
-    try { persistNotes(conversation, turn.notes.splice(0)); } finally { turn.settled.resolve(); }
+    try {
+      persistNotes(conversation, turn.notes);
+    } catch (err) {
+      getLogger("agent-core").warn({ err, key }, "Could not persist end-of-turn notes");
+    } finally {
+      turn.settled.resolve();
+    }
+  }
+
+  async function execute(
+    conversation: ConversationRef, session: SurfaceSession, initiator: AuthorRef,
+    first?: InboundMessage, resumed?: ActiveRun,
+  ): Promise<AgentTurnResult> {
+    const key = conversationKey(conversation);
+    const autoMod = first?.platform?.surface === "discord" && !!first.platform.autoModTrigger;
+    const autonomous = first?.serverScan || autoMod;
+    const now = Date.now();
+    const authoredText = resumed?.authoredText ?? first?.authoredText ?? first?.text ?? "";
+    const run: ActiveRun | undefined = resumed ?? (runs && !autonomous ? {
+      conversation: { ...conversation, isPrivate: conversation.isPrivate ?? isPersonalSpace(spaceKey(conversation.surface, conversation.spaceId)) },
+      initiator, owner: initiator, lastUserAuthor: initiator, knownUsers: [], pendingQueue: [], authoredText,
+      deliveryMeta: first?.deliveryMeta ?? session.deliveryMeta,
+      resumeAttempts: 0, status: "running", startedAt: now, updatedAt: now,
+    } : undefined);
+    const turn: ActiveTurn = {
+      initiator, owner: resumed ? resumed.owner : initiator,
+      knownUsers: new Map(resumed?.knownUsers.map(author => [author.userId, author])),
+      controller: new AbortController(), settled: Promise.withResolvers<void>(),
+      authoredText, serverScan: first?.serverScan, triggerImages: first ? triggerImages(first) : resumed?.triggerImages,
+      queue: resumed?.pendingQueue ?? [], lastUserAuthor: resumed?.lastUserAuthor ?? initiator,
+      notes: [], run, interrupted: draining,
+    };
+    activeTurns.set(key, turn);
+    try {
+      const result = await runTurn(conversation, turn, session, first, autoMod);
+      // A delivery already in flight at the deadline may have succeeded during cleanup.
+      if (result.status === "completed" || result.status === "paused") turn.interrupted = false;
+      return result;
+    } catch (err) {
+      if (turn.interrupted) return { status: "interrupted" };
+      fireHook(deps.hooks, "onTurnError", { conversation });
+      return { status: "error", message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        if (turn.interrupted) {
+          if (!run) {
+            for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation, inbound });
+          } else if (turn.emptyReset && !turn.queue.length) {
+            runs?.deleteActiveRun(key);
+          }
+          fireHook(deps.hooks, "onInterrupted", { conversation });
+        } else if (draining && run && turn.queue.length) {
+          // Delivery/wrap-up can finish after the last dequeue. Keep these follow-ups
+          // as a fresh request even if the old reply succeeded during abort cleanup.
+          const next = turn.queue[0];
+          const now = Date.now();
+          runs?.upsertActiveRun({
+            ...run, triggerImages: undefined, initiator: next.author, owner: next.author, lastUserAuthor: next.author,
+            authoredText: next.authoredText ?? next.text, knownUsers: [], pendingQueue: turn.queue,
+            deliveryMeta: next.deliveryMeta ?? run.deliveryMeta, status: "interrupted",
+            resumeAttempts: 0, startedAt: now, updatedAt: now,
+          });
+        } else {
+          if (run) runs?.deleteActiveRun(key);
+          for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation, inbound });
+        }
+      } finally {
+        endTurn(key, conversation, turn);
+      }
+    }
   }
 
   const core: AgentCore = {
-    async handleInbound(inbound: InboundMessage, session: SurfaceSession): Promise<AgentTurnResult> {
+    isDraining: () => draining,
+    async drain(timeoutMs) {
+      draining = true;
+      const done = Promise.all([...activeTurns.values()].map(turn => turn.settled.promise));
+      await waitUntilSettled(done, timeoutMs);
+      for (const turn of activeTurns.values()) {
+        if (turn.interrupted || turn.controller.signal.aborted) continue;
+        turn.interrupted = true;
+        // Persist synchronously at the deadline. A tool may ignore its AbortSignal.
+        try {
+          if (turn.run) runs?.markActiveRunInterrupted(snapshot(turn, turn.run));
+        } catch (err) {
+          getLogger("agent-core").error({ err }, "Could not mark interrupted run");
+        }
+        turn.controller.abort();
+      }
+      if (activeTurns.size) await waitUntilSettled(done, 5_000);
+    },
+
+    listResumableRuns(surface, spaceId) {
+      if (draining) return [];
+      return runs?.listResumableRuns(surface, spaceId).filter(run => {
+        const key = conversationKey(run.conversation);
+        if (activeTurns.has(key) || pendingRecovery.has(key)) return false;
+        pendingRecovery.set(key, { run, arrivals: [] });
+        if (run.resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+          getLogger("agent-core").warn({ key, attempts: run.resumeAttempts }, "Resume attempts exhausted, notifying conversation");
+        }
+        return true;
+      }) ?? [];
+    },
+
+    discardRecovery(run) {
+      const key = conversationKey(run.conversation);
+      const pending = pendingRecovery.get(key);
+      if (pending?.run !== run) return;
+      pendingRecovery.delete(key);
+      runs?.deleteActiveRun(key, run);
+      for (const inbound of pending.arrivals) fireHook(deps.hooks, "onUndelivered", { conversation: run.conversation, inbound });
+    },
+
+    async resumeInterrupted(run, session) {
+      const key = conversationKey(run.conversation);
+      if (draining || activeTurns.has(key)) return { status: "interrupted" };
+      pendingRecovery.delete(key);
+      if (run.resumeAttempts >= MAX_RESUME_ATTEMPTS) {
+        try {
+          await waitUntilSettled(session.deliver({
+            interim: true, cancelled: false, toolTrace: [],
+            segments: [{ kind: "text", text: "I restarted while working on this and couldn't resume automatically — reply here to continue." }],
+            usage: { model: deps.model.modelId, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+              cacheWriteTokens: 0, contextTokens: 0, contextLimit: deps.model.contextLimit },
+          }), 3_000);
+        } catch (err) {
+          getLogger("agent-core").warn({ err, key }, "Could not send resume failure notice");
+        } finally {
+          runs?.deleteActiveRun(key, run);
+        }
+        return { status: "interrupted" };
+      }
+      const claimed = runs?.incrementResumeAttempt(run);
+      if (!claimed) return { status: "interrupted" };
+      return execute(claimed.conversation, session, claimed.initiator, undefined, claimed);
+    },
+
+    async handleInbound(inbound, session) {
       const key = conversationKey(inbound.conversation);
       const active = activeTurns.get(key);
-      if (active?.closing || active?.controller.signal.aborted) {
-        // Delivery/pause is already underway. Re-enter with this message's own session and permissions.
+      const autonomous = inbound.serverScan || (inbound.platform?.surface === "discord" && inbound.platform.autoModTrigger);
+      if (draining && autonomous) return { status: "interrupted" };
+      if (active && !active.interrupted && ((!draining && active.closing) || active.controller.signal.aborted)) {
         await active.settled.promise;
         return core.handleInbound(inbound, session);
       }
       if (active) {
+        if (active.run && active.run.conversation.spaceId !== inbound.conversation.spaceId) {
+          return { status: "error", message: "Conversation space mismatch" };
+        }
         active.queue.push(inbound);
+        if (active.run) runs?.updateActiveRunCheckpoint(snapshot(active, active.run));
         fireHook(deps.hooks, "onQueued", { conversation: inbound.conversation, inbound });
         return { status: "queued" };
       }
 
-      const turn: ActiveTurn = {
-        initiator: inbound.author,
-        owner: inbound.author,
-        knownUsers: new Map(),
-        controller: new AbortController(),
-        settled: Promise.withResolvers<void>(),
-        authoredText: inbound.authoredText ?? inbound.text,
-        serverScan: inbound.serverScan,
-        triggerImages: triggerImages(inbound),
-        queue: [],
-        lastUserAuthor: inbound.author,
-        notes: [],
-      };
-      activeTurns.set(key, turn);
-      try {
-        const autoMod = inbound.platform?.surface === "discord" && !!inbound.platform.autoModTrigger;
-        return await runTurn(
-          inbound.conversation,
-          turn,
-          session,
-          modelInput(inbound),
-          inbound.mentionedUsers,
-          autoMod,
-          inbound.sentAt,
-        );
-      } catch (err) {
-        fireHook(deps.hooks, "onTurnError", { conversation: inbound.conversation });
-        return { status: "error", message: err instanceof Error ? err.message : String(err) };
-      } finally {
-        for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
-        endTurn(key, inbound.conversation, turn);
+      // Includes messages arriving during channel resolution on boot, and a second
+      // inbound for a conversation already parked by this drain.
+      const pending = runs?.getResumableRun(key);
+      if (pending) {
+        if (pending.conversation.spaceId !== inbound.conversation.spaceId) return { status: "error", message: "Conversation space mismatch" };
+        const recovery = pendingRecovery.get(key);
+        const resolving = recovery && recovery.run.startedAt === pending.startedAt && recovery.run.resumeAttempts === pending.resumeAttempts;
+        if (pending.resumeAttempts < MAX_RESUME_ATTEMPTS && (draining || resolving)) {
+          pending.pendingQueue.push(inbound);
+          runs?.updateActiveRunCheckpoint(pending);
+          if (resolving) recovery.arrivals.push(inbound);
+          return { status: "queued" };
+        }
+        // No recovery owns this row. A new request must be allowed to start.
+        pendingRecovery.delete(key);
+        runs?.deleteActiveRun(key);
       }
+      return execute(inbound.conversation, session, inbound.author, inbound);
     },
 
-    async resume(conversation: ConversationRef, resumption: TurnResumption, session: SurfaceSession): Promise<AgentTurnResult> {
-      const key = conversationKey(conversation);
-      if (activeTurns.has(key)) {
+    async resume(conversation, resumption, session) {
+      if (activeTurns.has(conversationKey(conversation))) {
         return { status: "error", message: "a turn is already active for this conversation" };
       }
-
-      const turn: ActiveTurn = {
-        initiator: resumption.by,
-        owner: resumption.by,
-        knownUsers: new Map(),
-        controller: new AbortController(),
-        settled: Promise.withResolvers<void>(),
-        authoredText: "",
-        queue: [],
-        lastUserAuthor: resumption.by,
-        notes: [],
-      };
-      activeTurns.set(key, turn);
-      try {
-        // A resumed turn is always a human-driven continuation (button click), never the
-        // autonomous auto-mod driver itself — ask_question isn't in AUTO_MOD_ONLY_TOOLS, so this
-        // can't strand a paused auto-mod turn.
-        return await runTurn(conversation, turn, session, formatResumptionAsUserTurn(resumption), undefined, false);
-      } catch (err) {
-        fireHook(deps.hooks, "onTurnError", { conversation });
-        return { status: "error", message: err instanceof Error ? err.message : String(err) };
-      } finally {
-        for (const inbound of turn.queue) fireHook(deps.hooks, "onUndelivered", { conversation: inbound.conversation, inbound });
-        endTurn(key, conversation, turn);
-      }
+      return core.handleInbound({
+        conversation, author: resumption.by, text: formatResumptionAsUserTurn(resumption), authoredText: "",
+      }, session);
     },
 
     cancel(conversation: ConversationRef, byAuthor: AuthorRef): CancelOutcome {
@@ -402,6 +556,8 @@ export function createAgentCore(deps: AgentCoreDeps): AgentCore {
       const turn = activeTurns.get(key);
       if (!turn) return { status: "no-active-turn" };
       if (!sameAuthor(turn.initiator, byAuthor)) return { status: "forbidden", owner: turn.initiator };
+      if (turn.interrupted) return { status: "no-active-turn" };
+      if (turn.run) runs?.deleteActiveRun(key);
       turn.controller.abort();
       return { status: "cancelling" };
     },

@@ -103,3 +103,15 @@ export function superviseSlackApp(
     })();
   });
 }
+
+/** Socket Mode can connect on a later supervisor restart even when the first start rejects. */
+export function startSlackWithRecovery(app: App, receiver: SocketModeReceiver, recover: () => Promise<void>, logger: Logger) {
+  let started = false;
+  const ready = () => {
+    if (started) return;
+    started = true;
+    void recover().catch(err => logger.error({ err }, "Slack recovery failed"));
+  };
+  receiver.client.once("connected", ready);
+  void app.start().then(ready).catch(err => logger.error({ err }, "Slack startup failed"));
+}

@@ -36,6 +36,25 @@ export const conversations = sqliteTable("conversations", {
   initialThreadContext: text("initial_thread_context"),
 }, (t) => [index("idx_conversations_created_at").on(t.createdAt)]);
 
+export const activeRuns = sqliteTable("active_runs", {
+  conversationKey: text("conversation_key").primaryKey(),
+  surface: text("surface").notNull(),
+  spaceId: text("space_id").notNull(),
+  conversationId: text("conversation_id").notNull(),
+  isPrivate: integer("is_private", { mode: "boolean" }).notNull().default(false),
+  privacyUnverified: integer("privacy_unverified", { mode: "boolean" }).notNull().default(false),
+  initiatorJson: text("initiator_json").notNull(),
+  ownerJson: text("owner_json"),
+  knownUsersJson: text("known_users_json").notNull().default("[]"),
+  authoredText: text("authored_text").notNull().default(""),
+  pendingQueueJson: text("pending_queue_json").notNull().default("[]"),
+  deliveryMetaJson: text("delivery_meta_json").notNull(),
+  status: text("status", { enum: ["running", "interrupted"] }).notNull(),
+  resumeAttempts: integer("resume_attempts").notNull().default(0),
+  startedAt: integer("started_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [index("active_runs_recovery").on(t.surface, t.status, t.updatedAt)]);
+
 export const serverContext = sqliteTable("server_context", {
   guildId: text("guild_id").primaryKey(),
   content: text("content").notNull(),

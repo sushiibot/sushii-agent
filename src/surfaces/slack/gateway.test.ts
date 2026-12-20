@@ -1,6 +1,12 @@
+import { Database } from "bun:sqlite";
+import { applySchema } from "../../db/index.ts";
+import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
+import { createAgentCore } from "../../core/agentCore.ts";
+import { createHookBus } from "../../core/hooks.ts";
+import { drainForShutdown } from "../../shutdown.ts";
 import { describe, expect, test } from "bun:test";
 import type { App } from "@slack/bolt";
-import type { AgentCore, AgentReply, AgentTurnResult, InboundMessage, SandboxHost, SurfaceSession } from "../../core/contracts.ts";
+import type { AgentCore, AgentReply, AgentTurnResult, InboundMessage, SandboxHost, SpaceMemoryStore, SurfaceSession } from "../../core/contracts.ts";
 import { startSlackAgentLoop, type SlackAgentClient } from "./gateway.ts";
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
@@ -17,6 +23,11 @@ function fakeCore(inbounds: { inbound: InboundMessage; session: SurfaceSession }
       await session.deliver(reply);
       return { status: "completed", reply };
     },
+    isDraining: () => false,
+    async drain() {},
+    listResumableRuns: () => [],
+    discardRecovery() {},
+    async resumeInterrupted() { return { status: "interrupted" }; },
     async resume() { return { status: "error", message: "n/a" }; },
     appendSystemNote() {},
     cancel() { return { status: "no-active-turn" }; },
@@ -161,10 +172,8 @@ describe("startSlackAgentLoop", () => {
     const rec: Recorder = { posts: [], reactions: [] };
     const h = fakeApp();
     const core: AgentCore = {
+      ...fakeCore([]),
       async handleInbound(): Promise<AgentTurnResult> { return { status: "error", message: "boom" }; },
-      async resume() { return { status: "error", message: "n/a" }; },
-      appendSystemNote() {},
-      cancel() { return { status: "no-active-turn" }; },
     };
     startSlackAgentLoop(h.app, deps(core, fakeClient(rec)));
     await h.emit("app_mention", { type: "app_mention", user: "U1", text: "<@UBOT> hi", ts: "6000.0001", channel: "C1" });
@@ -183,4 +192,75 @@ describe("startSlackAgentLoop", () => {
     expect(inbounds[0].inbound.conversation.conversationId).toBe("7000.0001"); // threaded under root
     expect(rec.posts[0].thread_ts).toBe("7000.0001");
   });
+});
+
+test("Slack startup resumes only this team and restores threaded delivery, progress and hosts", async () => {
+  const h = fakeApp();
+  const rec: Recorder = { posts: [], reactions: [] };
+  const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
+  const core = fakeCore(inbounds);
+  const sandboxHost = {} as SandboxHost;
+  const progress: string[] = [];
+  const loop = startSlackAgentLoop(h.app, {
+    ...deps(core, fakeClient(rec)), sandboxHost,
+    progress: { track: () => progress.push("track"), untrack: () => progress.push("untrack") },
+  });
+  await h.emit("app_mention", { user: "U1", text: "help", ts: "2.1", thread_ts: "1.1", channel: "C" });
+  const { author, conversation, deliveryMeta } = inbounds[0].inbound;
+  expect(deliveryMeta).toEqual({ channelId: "C", threadTs: "1.1", triggerTs: "2.1" });
+  const run = {
+    conversation, deliveryMeta, initiator: author, owner: null, lastUserAuthor: author, knownUsers: [],
+    authoredText: "help", pendingQueue: [], status: "running" as const, resumeAttempts: 0, startedAt: 1, updatedAt: 1,
+  };
+  const discarded: string[] = [];
+  core.discardRecovery = run => discarded.push(run.conversation.spaceId);
+  core.listResumableRuns = (surface, team) => {
+    expect([surface, team]).toEqual(["slack", "T123"]);
+    return [{ ...run, conversation: { ...conversation, spaceId: "other" } }, run];
+  };
+  core.resumeInterrupted = async (_, session) => {
+    expect(session.hosts.sandbox).toBe(sandboxHost);
+    await session.deliver(fakeReply("continued"));
+    return { status: "completed", reply: fakeReply() };
+  };
+  await loop.resumeInterrupted();
+  expect(rec.posts.slice(1)).toEqual([{ channel: "C", thread_ts: "1.1", text: "continued" }]);
+  expect(discarded).toEqual(["other"]);
+  expect(progress).toEqual(["track", "untrack", "track", "untrack"]);
+});
+
+test("shutdown waits for Slack reply lookup and persists the inbound before teardown", async () => {
+  const db = new Database(":memory:");
+  try {
+    applySchema(db);
+    const store = new SqliteConversationStore(db);
+    const core = createAgentCore({
+      store, memory: {} as SpaceMemoryStore, hooks: createHookBus(),
+      behavior: "", model: { modelId: "test", contextLimit: 1000 }, tools: { resolve: () => [] },
+    });
+    const h = fakeApp();
+    const client = fakeClient({ posts: [], reactions: [] });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    client.conversations.replies = async () => {
+      entered.resolve();
+      await release.promise;
+      return { messages: [{ user: "U2", text: "parent" }] };
+    };
+    const loop = startSlackAgentLoop(h.app, deps(core, client));
+    const trigger = h.emit("app_mention", { user: "U1", text: "question", ts: "2.1", thread_ts: "1.1", channel: "C" });
+    await entered.promise;
+    let stopped = false;
+    const drain = drainForShutdown([core], [loop], 1000).then(() => { stopped = true; });
+    await Bun.sleep(0);
+    expect(stopped).toBe(false);
+    release.resolve();
+    await drain;
+    const run = store.activeRuns.getActiveRun("slack:1.1")!;
+    expect(run.status).toBe("interrupted");
+    expect(JSON.stringify(store.load(run.conversation))).toContain("parent");
+    await trigger;
+  } finally {
+    db.close();
+  }
 });
