@@ -42,9 +42,9 @@ jobs:
         run: |
           curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz" \
             | tar -xz -C /usr/local/bin --strip-components=1 "lychee-x86_64-unknown-linux-gnu/lychee"
-      # Matches the Dockerfile's ripgrep (wiki search); without it those tests skip rather than run.
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+      # Matches the Dockerfile's ripgrep + poppler-utils; without them wiki search and PDF tests skip.
+      - name: Install ripgrep and poppler-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep poppler-utils
       - run: bun install --frozen-lockfile
       # Keep Git subprocess tests on Bun's established sequential runner within each shard.
       - run: bun run test --shard=${{ matrix.shard }}/2

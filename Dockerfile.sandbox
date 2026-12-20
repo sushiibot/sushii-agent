@@ -3,7 +3,10 @@ FROM oven/bun:1.4.2-debian
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash util-linux poppler-utils ripgrep python3 python3-pil jq file unzip \
+      bash util-linux poppler-utils qpdf ripgrep jq file \
+      unzip 7zip zstd xz-utils sqlite3 \
+      pandoc tesseract-ocr libimage-exiftool-perl ffmpeg \
+      python3 python3-pil python3-openpyxl python3-docx python3-bs4 python3-lxml python3-yaml \
     && command -v choom && command -v setpriv && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10002 worker \
     && useradd --uid 10002 --gid 10002 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin worker \
