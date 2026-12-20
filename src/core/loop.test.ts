@@ -1272,3 +1272,110 @@ describe("labeled ephemeral images", () => {
     }
   });
 });
+
+const { runLoop } = await import("./loop.ts");
+const { sandboxAgentEntry } = await import("./tools/sandbox/sandboxAgent.ts");
+const { askQuestionEntry } = await import("./tools/portable/tools.ts");
+const { startFakeModel } = await import("../sandbox/__fixtures__/fakeModel.ts");
+
+describe("runLoop turn resources", () => {
+  function toolsResponse(...calls: { toolName: string; input: object }[]) {
+    const toolCalls = calls.map((c, i) => ({ ...c, toolCallId: `${callCount}-${i}` }));
+    return {
+      text: "", toolCalls, finishReason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 },
+      response: { messages: [{ role: "assistant", content: toolCalls.map(c => ({ type: "tool-call", ...c })) }] },
+    };
+  }
+
+  for (const exit of ["answer", "pause", "cancel", "throw", "wrap"]) {
+    test(`batched sandbox tasks reuse one workspace and release it on ${exit}`, async () => {
+      const fake = startFakeModel(turn => turn === 1 ? "initial findings" : "updated findings");
+      let created = 0;
+      let disposed = 0;
+      const controller = new AbortController();
+      const { deps } = coreDeps();
+      const base = {
+        space: ref, memory: deps.memory, store: deps.store, log: {},
+        sandbox: {
+          model: fake.model, maxConcurrent: 1,
+          backend: {
+            async createWorkspace() {
+              created++;
+              return {
+                id: String(created), async writeFile() {}, async exec() { throw new Error("unused"); },
+                async readFile() { throw new Error("unused"); },
+                async dispose() { await Bun.sleep(5); disposed++; },
+              };
+            },
+          },
+        },
+      };
+      const input = { task: "compute a summary" };
+      let transcript = "";
+      respond = async (call, params) => {
+        if (call === 1) return toolsResponse(
+          { toolName: "sandbox_agent", input },
+          { toolName: "sandbox_agent", input: { task: "more detail" } },
+        );
+        transcript = JSON.stringify(params.messages);
+        if (exit === "throw") throw new Error("model failed");
+        if (exit === "pause") return toolsResponse({ toolName: "ask_question", input: { question: "Pick", choices: ["a", "b"] } });
+        return { text: "done", toolCalls: [], finishReason: "stop", response: { messages: [{ role: "assistant", content: "done" }] } };
+      };
+      try {
+        const result = runLoop([], {
+          model: deps.model, hooks: deps.hooks, toModel: () => "test", toolEntries: [sandboxAgentEntry, askQuestionEntry],
+          maxIterations: exit === "wrap" ? 1 : 3,
+        }, {
+          conversation: ref, owner: author("u1"), knownUsers: new Map(), toolContextBase: base,
+          systemPrompt: "test", dequeue: () => [], isCancelled: () => controller.signal.aborted, abortSignal: controller.signal,
+          checkpoint(messages) {
+            transcript = JSON.stringify(messages);
+            if (exit === "cancel") controller.abort();
+          },
+        });
+        if (exit === "throw") await expect(result).rejects.toThrow("model failed");
+        else {
+          const outcome = await result;
+          expect(outcome.cancelled).toBe(exit === "cancel");
+          expect(!!outcome.pending).toBe(exit === "pause");
+          if (exit === "wrap") expect(outcome.reply.stoppedEarly).toBe("iterations");
+        }
+        expect(transcript).toContain("initial findings");
+        expect(transcript).toContain("updated findings");
+        expect(fake.requests[1]!.raw).toContain("more detail");
+        expect(created).toBe(1);
+        expect(disposed).toBe(1);
+        // Re-enter the same space with the only process slot available.
+        const next = await sandboxAgentEntry.execute(input, { ...base, owner: null });
+        expect(next.content).toContain("updated findings");
+        expect(disposed).toBe(2);
+      } finally {
+        fake.stop();
+      }
+    }, 10_000);
+  }
+
+  test("cleanup starts in reverse order and awaits every callback despite failures", async () => {
+    const events: string[] = [];
+    const tool: ToolEntry = {
+      name: "resource", requiresHosts: [], definition: { name: "resource", description: "test", parameters: {} },
+      async execute(_, ctx) {
+        ctx.turnResources!.onCleanup(async () => { events.push("first"); await Bun.sleep(5); events.push("finished"); });
+        ctx.turnResources!.onCleanup(() => { events.push("second"); throw new Error("cleanup failed"); });
+        ctx.turnResources!.onCleanup(async () => { events.push("third"); throw new Error("async cleanup failed"); });
+        return { content: "ok" };
+      },
+    };
+    const { deps } = coreDeps();
+    respond = async call => {
+      if (call === 1) return toolsResponse({ toolName: tool.name, input: {} });
+      throw new Error("parent failed");
+    };
+    await expect(runLoop([], { model: deps.model, hooks: deps.hooks, toModel: () => "test", toolEntries: [tool] }, {
+      conversation: ref, owner: null, knownUsers: new Map(), systemPrompt: "test", dequeue: () => [], isCancelled: () => false,
+      toolContextBase: { space: ref, memory: deps.memory, store: deps.store, log: {} },
+    })).rejects.toThrow("parent failed");
+    expect(events).toEqual(["third", "second", "first", "finished"]);
+  });
+});

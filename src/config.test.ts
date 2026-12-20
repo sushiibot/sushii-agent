@@ -136,6 +136,17 @@ describe("teamGuildConfigs", () => {
   });
 });
 
+test("sandbox defaults match one sidecar and use a separate context limit from wiki sync", () => {
+  const script = `import { config } from "./config.ts"; console.log(JSON.stringify(config.sandbox))`;
+  const proc = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+    cwd: import.meta.dir, env: { OPENAI_API_KEY: "x", WIKI_SYNC_CONTEXT_LIMIT: "800000" },
+  });
+  expect(proc.exitCode).toBe(0);
+  expect(JSON.parse(proc.stdout.toString().trim().split("\n").at(-1)!)).toMatchObject({
+    contextLimit: 200_000, maxOutputTokens: 16_384, maxConcurrent: 1,
+  });
+});
+
 test("config imports without DISCORD_BOT_TOKEN, and requireDiscordBotToken names it", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "cfg-import-"));
   try {

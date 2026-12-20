@@ -1,6 +1,6 @@
 import * as nip19 from "nostr-tools/nip19";
 import { trace } from "@opentelemetry/api";
-import type { AgentCore, ConversationRef, FsHost, InboundMessage } from "../../core/contracts.ts";
+import type { AgentCore, ConversationRef, FsHost, InboundMessage, SandboxHost } from "../../core/contracts.ts";
 import { getLogger } from "../../logger.ts";
 import { channelIdOf, type BuzzChannel, type BuzzClient, type BuzzEvent } from "./buzzClient.ts";
 import { BuzzSurfaceSession, segmentsToText } from "./session.ts";
@@ -85,6 +85,7 @@ export interface BuzzSurfaceDeps {
   /** This community's wiki as an `fs` root, exposing read/search/list tools. Omitted → the community
    *  has no wiki access, so wiki readability is scoped per community by whether this is provided. */
   fsHost?: FsHost;
+  sandboxHost?: SandboxHost;
   /** Live tool-progress registry (shared across relays on one hook bus). Omitted → no progress
    *  display; the turn still runs and errors are still reported. */
   progress?: BuzzProgressRegistry;
@@ -148,7 +149,10 @@ export function startBuzzSurface(deps: BuzzSurfaceDeps): { stop: () => void } {
       // gating disclosure on privacy (team_config) must not trust it.
       privacyUnverified: chType === "unknown",
     };
-    const session = new BuzzSurfaceSession({ client, ownPubkey: selfPubkey, channelId, replyToId: threadRoot, fsHost: deps.fsHost });
+    const session = new BuzzSurfaceSession({
+      client, ownPubkey: selfPubkey, channelId, replyToId: threadRoot,
+      fsHost: deps.fsHost, sandboxHost: deps.sandboxHost,
+    });
     const inbound: InboundMessage = {
       conversation,
       author: { surface: SURFACE, userId: event.pubkey, username: null },

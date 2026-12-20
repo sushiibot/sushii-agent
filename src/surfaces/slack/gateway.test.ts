@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { App } from "@slack/bolt";
-import type { AgentCore, AgentReply, AgentTurnResult, InboundMessage, SurfaceSession } from "../../core/contracts.ts";
+import type { AgentCore, AgentReply, AgentTurnResult, InboundMessage, SandboxHost, SurfaceSession } from "../../core/contracts.ts";
 import { startSlackAgentLoop, type SlackAgentClient } from "./gateway.ts";
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
@@ -65,6 +65,19 @@ function fakeApp() {
 const deps = (core: AgentCore, client: SlackAgentClient) => ({ core, client, selfId: "UBOT", selfName: "sushii", teamId: "T123" });
 
 describe("startSlackAgentLoop", () => {
+  test("the configured sandbox reaches Slack turns without a wiki or Discord host", async () => {
+    const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
+    const sandboxHost = {} as SandboxHost;
+    const h = fakeApp();
+    startSlackAgentLoop(h.app, {
+      ...deps(fakeCore(inbounds), fakeClient({ posts: [], reactions: [] })), sandboxHost,
+    });
+    await h.emit("app_mention", { type: "app_mention", user: "U1", text: "<@UBOT> compute", ts: "1000.0001", channel: "C1", team: "T123" });
+    await tick();
+    expect(inbounds[0].session.hosts.sandbox).toBe(sandboxHost);
+    expect(inbounds[0].session.hosts.discord).toBeUndefined();
+  });
+
   test("an app_mention builds an InboundMessage with the bot mention stripped, not private", async () => {
     const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
     const rec: Recorder = { posts: [], reactions: [] };

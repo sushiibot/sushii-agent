@@ -1,3 +1,6 @@
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { type Span, SpanStatusCode } from "@opentelemetry/api";
+import { tracer } from "../../telemetry.ts";
 import { getLogger } from "../../logger.ts";
 
 const log = getLogger("agentRuntime.pi");
@@ -137,4 +140,83 @@ export function assertExactTools(session: ToolSetSession, expected: readonly str
   if (same(registered, want) && same(active, want)) return;
   session.dispose();
   throw new Error(`${label}: unexpected pi tool set (registered ${registered.join(",")}; active ${active.join(",")}; want ${want.join(",")})`);
+}
+
+/** Mirror Pi model turns and tool calls under the active invoke_agent span.
+ * Keep content, tool arguments and results out of traces. */
+export function createSessionSpans(modelId: string, knownTools: ReadonlySet<string>) {
+  const toolSpans = new Map<string, Span>();
+  let turnSpan: Span | null = null;
+
+  function endTurn(usage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined, finishReason: string, isError: boolean): void {
+    if (!turnSpan) return;
+    turnSpan.setAttribute("gen_ai.response.finish_reasons", [finishReason]);
+    if (usage) {
+      turnSpan.setAttribute("gen_ai.usage.input_tokens", usage.input + usage.cacheRead + usage.cacheWrite);
+      turnSpan.setAttribute("gen_ai.usage.cache_read.input_tokens", usage.cacheRead);
+      turnSpan.setAttribute("gen_ai.usage.cache_creation.input_tokens", usage.cacheWrite);
+      turnSpan.setAttribute("gen_ai.usage.output_tokens", usage.output);
+    }
+    if (isError) {
+      turnSpan.setAttribute("error.type", "_OTHER");
+      turnSpan.setStatus({ code: SpanStatusCode.ERROR });
+    }
+  }
+
+  return {
+    handle(event: AgentSessionEvent): void {
+      switch (event.type) {
+        case "turn_start":
+          turnSpan = tracer.startSpan(`chat ${modelId}`, {
+            attributes: {
+              "gen_ai.operation.name": "chat",
+              "gen_ai.request.model": modelId,
+              "gen_ai.provider.name": modelId.includes("/") ? modelId.split("/")[0] : "openrouter",
+            },
+          });
+          break;
+        case "turn_end":
+          // Pi need not forward terminal stream updates. The final assistant message
+          // carries usage for both successful and failed completions.
+          if (event.message.role === "assistant") {
+            const { usage, stopReason } = event.message;
+            endTurn(usage, stopReason, stopReason === "error" || stopReason === "aborted");
+          }
+          turnSpan?.end();
+          turnSpan = null;
+          break;
+        case "tool_execution_start":
+          toolSpans.set(
+            event.toolCallId,
+            tracer.startSpan("execute_tool", {
+              attributes: {
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.tool.name": knownTools.has(event.toolName) ? event.toolName : "unknown",
+                "gen_ai.tool.call.id": event.toolCallId,
+              },
+            }),
+          );
+          break;
+        case "tool_execution_end": {
+          const span = toolSpans.get(event.toolCallId);
+          if (span) {
+            if (event.isError) {
+              span.setAttribute("error.type", "_OTHER");
+              span.setStatus({ code: SpanStatusCode.ERROR });
+            }
+            span.end();
+            toolSpans.delete(event.toolCallId);
+          }
+          break;
+        }
+      }
+    },
+    /** Safety net: closes any span left open by an error path that skips its matching *_end event. */
+    endAll(): void {
+      turnSpan?.end();
+      turnSpan = null;
+      for (const span of toolSpans.values()) span.end();
+      toolSpans.clear();
+    },
+  };
 }

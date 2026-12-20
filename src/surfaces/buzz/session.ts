@@ -6,6 +6,7 @@ import type {
   PromptGuidance,
   RenderContext,
   ReplySegment,
+  SandboxHost,
   SurfaceCapabilities,
   SurfaceSession,
   ToolHosts,
@@ -56,6 +57,7 @@ export interface BuzzSurfaceSessionOptions {
   /** This community's wiki as an `fs` root (read/search/list). Omitted → no wiki tools for the
    *  community, so a community reads only the wiki its relay is explicitly mapped to. */
   fsHost?: FsHost;
+  sandboxHost?: SandboxHost;
 }
 
 export class BuzzSurfaceSession implements SurfaceSession {
@@ -78,7 +80,7 @@ export class BuzzSurfaceSession implements SurfaceSession {
     this.client = opts.client;
     this.channelId = opts.channelId;
     this.replyToId = opts.replyToId;
-    this.hosts = opts.fsHost ? { fs: opts.fsHost } : {};
+    this.hosts = { fs: opts.fsHost, sandbox: opts.sandboxHost };
   }
 
   async deliver(reply: AgentReply): Promise<{ messageId?: string }> {

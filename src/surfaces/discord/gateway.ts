@@ -11,7 +11,7 @@ import {
   type ThreadChannel,
 } from "discord.js";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
-import type { AgentCore, AuthorRef, ChannelRef, ConversationRef, HookBus, InboundMessage, ToolHosts } from "../../core/contracts.ts";
+import type { AgentCore, AuthorRef, ChannelRef, ConversationRef, HookBus, InboundMessage, SandboxHost, ToolHosts } from "../../core/contracts.ts";
 import { conversationKey } from "../../core/contracts.ts";
 import { SqliteConversationStore } from "../../core/stores/conversationStore.ts";
 import type { SpaceMemoryStore } from "../../core/contracts.ts";
@@ -164,9 +164,15 @@ function approvalThread(thread: ThreadChannel): ApprovalThread {
   };
 }
 
-/** `turn` is set only for a real conversation turn: server actions are never offered to the
- *  background scan or the auto-mod driver. */
-function buildHosts(client: Client<true>, guildId: string, turn?: { thread: ThreadChannel; source?: { message: Message; memory: SpaceMemoryStore }; requester: { id: string; username: string } }, autoModScope?: AutoModScope): ToolHosts {
+/** Only conversational turns receive server actions and the optional sandbox. */
+interface ConversationTurn {
+  thread: ThreadChannel;
+  requester: { id: string; username: string };
+  source?: { message: Message; memory: SpaceMemoryStore };
+  sandboxHost?: SandboxHost;
+}
+
+function buildHosts(client: Client<true>, guildId: string, turn?: ConversationTurn, autoModScope?: AutoModScope): ToolHosts {
   const guildConfig = config.guildConfig[guildId];
   const serverActions = turn && serverActionsEnabled(SURFACE, guildId)
     ? new DiscordServerActionsHost(client, guildId, approvalThread(turn.thread), turn.requester)
@@ -187,6 +193,7 @@ function buildHosts(client: Client<true>, guildId: string, turn?: { thread: Thre
         confirmServerMemory(turn.thread, authorId, change) : undefined,
     }),
     messageCache: new DiscordMessageCacheHost(getDb(), guildId, client),
+    sandbox: autoModScope ? undefined : turn?.sandboxHost,
     mcp,
     fs,
     serverActions,
@@ -200,6 +207,7 @@ function dropUnsubmittedDraft(hosts: ToolHosts): void {
 // ── Surface wiring ────────────────────────────────────────────────────────────
 
 export interface DiscordSurfaceDeps {
+  sandboxHost?: SandboxHost;
   client: Client<true>;
   core: AgentCore;
   store: SqliteConversationStore;
@@ -429,7 +437,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
         span.setAttribute("agent.thread_context_chars", threadContext.length);
         span.setAttribute("agent.interstitial_chars", turnText.length - baseText.length);
         const tracker = new ToolProgressTracker(thread);
-        const hosts = buildHosts(client, guildId, { thread, source: { message, memory }, requester: { id: message.author.id, username: message.author.username } });
+        const hosts = buildHosts(client, guildId, {
+          thread, source: { message, memory }, sandboxHost: deps.sandboxHost,
+          requester: { id: message.author.id, username: message.author.username },
+        });
         const session = new DiscordSurfaceSession({
           client,
           thread,
@@ -675,7 +686,10 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps): void {
       const by = await memberAuthor(thread, interaction.user.id, guildConfig.allowedRoles);
       const channel = threadChannelRef(thread);
       const tracker = new ToolProgressTracker(thread);
-      const hosts = buildHosts(client, guildId, { thread, requester: { id: interaction.user.id, username: interaction.user.username } });
+      const hosts = buildHosts(client, guildId, {
+        thread, sandboxHost: deps.sandboxHost,
+        requester: { id: interaction.user.id, username: interaction.user.username },
+      });
       const session = new DiscordSurfaceSession({
         client,
         thread,

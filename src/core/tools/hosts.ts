@@ -5,6 +5,7 @@
 // pins the shape each tool entry is written against.
 //
 // All types are neutral (strings, numbers, plain objects) — no discord.js in signatures.
+import type { SandboxBackend, SandboxLimits, SandboxModel } from "../../sandbox/types.ts";
 import type { AddOpsResult, DraftTool } from "./serverActions/schema.ts";
 
 // Inlined rather than imported from src/tools/listAutomodRules.ts — that file pulls in
@@ -413,6 +414,20 @@ declare module "../contracts.ts" {
 
     /** For `delete_user_messages`, which selects candidates from the cache before deleting live. */
     findDeletableMessages(args: { userId: string; channelId: string; limit: number }): Promise<{ discord_id: string; content: string; created_at: number }[]>;
+  }
+
+  /** Present only where a sandbox is configured, which is what makes sandbox_agent opt-in. */
+  interface SandboxHost {
+    backend: SandboxBackend;
+    maxConcurrent: number;
+    model: SandboxModel;
+    limits?: Partial<SandboxLimits>;
+    /** Override both run and check waits for short polling in tests. */
+    defaultWaitMs?: number;
+  }
+
+  interface ToolHosts {
+    sandbox?: SandboxHost;
   }
 
   interface FsHost {

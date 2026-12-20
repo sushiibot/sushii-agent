@@ -94,6 +94,15 @@ describe("CoreToolRegistry", () => {
     expect(tools.resolve(fakeSession({}), { ...SPACE, autoMod: true }).map(e => e.name)).not.toContain("read_pdf");
   });
 
+  test("sandbox_agent appears only with a sandbox host and stays outside autonomous moderation", () => {
+    const names = (hosts: ToolHosts, autoMod = false) => registry().resolve(fakeSession(hosts), { ...SPACE, autoMod }).map((e) => e.name);
+    const hosts: ToolHosts = { sandbox: {} as never };
+    expect(names({})).not.toContain("sandbox_agent");
+    expect(names({ discord: {} as never })).not.toContain("sandbox_agent");
+    expect(names(hosts)).toContain("sandbox_agent");
+    expect(names(hosts, true)).not.toContain("sandbox_agent");
+  });
+
   test("web_search/fetch_url_content hidden when no Exa key is configured", () => {
     const names = registry({ ...AVAILABLE, exa: false }).resolve(fakeSession({}), SPACE).map((e) => e.name);
 

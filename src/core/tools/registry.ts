@@ -15,6 +15,7 @@ import { FS_TOOL_ENTRIES } from "./fs/tools.ts";
 import { TEAM_TOOL_ENTRIES } from "./team/tools.ts";
 import { LOCAL_DISPATCH_TOOL_ENTRIES } from "./localDispatch/tools.ts";
 import { SERVER_ACTIONS_TOOL_ENTRIES } from "./serverActions/tools.ts";
+import { sandboxAgentEntry } from "./sandbox/sandboxAgent.ts";
 
 export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...MESSAGE_CACHE_TOOL_ENTRIES,
@@ -27,6 +28,7 @@ export const ALL_TOOL_ENTRIES: ToolEntry<keyof ToolHosts>[] = [
   ...LOCAL_DISPATCH_TOOL_ENTRIES,
   ...SERVER_ACTIONS_TOOL_ENTRIES,
   deleteUserMessagesEntry,
+  sandboxAgentEntry,
 ];
 
 /** Restricted to the autonomous auto-mod driver — a conversational request must never see these. */
@@ -36,7 +38,7 @@ const AUTO_MOD_ONLY_TOOLS = new Set(["timeout_member", "delete_user_messages", "
  *  trigger and prompt lines, not just chat access. */
 const MODERATION_MODULE_TOOLS = new Set(["list_automod_rules", "search_audit_log"]);
 const AUTOMOD_EXCLUDED = new Set([
-  "read_pdf", "search_discussions", "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
+  "read_pdf", "sandbox_agent", "search_discussions", "memory", "update_server_context", "update_profile", "reset_conversation", "ask_question",
 ]);
 const EXA_TOOLS = new Set(["web_search", "fetch_url_content"]);
 const GRAFANA_TOOLS = new Set(["search_logs", "get_trace"]);

@@ -56,6 +56,13 @@ export interface Config {
      *  `buzz.avatarUrl` (see orchestration/teams.ts's buzzAvatarFor). */
     avatarUrl: string | undefined;
   };
+  sandbox: {
+    socketPath: string | undefined;
+    model: string;
+    contextLimit: number;
+    maxOutputTokens: number;
+    maxConcurrent: number;
+  };
   wikiSync: {
     repoUrl: string | undefined;
     cloneDir: string;
@@ -223,6 +230,10 @@ export function teamGuildConfigs(teams: Record<string, TeamConfig>): Record<stri
 const loadedTeams = loadTeams();
 const derivedGuildConfig = teamGuildConfigs(loadedTeams);
 
+// The sandbox subagent shares the vision model defaults with wiki-sync.
+const wikiModel = optional("WIKI_SYNC_MODEL", "deepseek/deepseek-v4.1-flash");
+const wikiContextLimit = positiveInt("WIKI_SYNC_CONTEXT_LIMIT", 800000);
+
 export const config: Config = {
   openaiBaseUrl: optional("OPENAI_BASE_URL", "https://openrouter.ai/api/v1"),
   openaiModel: optional("OPENAI_MODEL", "openai/gpt-6-luna"),
@@ -250,6 +261,13 @@ export const config: Config = {
     displayName: optional("BUZZ_DISPLAY_NAME", "sushii-agent"),
     avatarUrl: process.env["BUZZ_AVATAR_URL"],
   },
+  sandbox: {
+    socketPath: process.env["SANDBOX_SOCKET_PATH"]?.trim() || undefined,
+    model: optional("SANDBOX_MODEL", wikiModel),
+    contextLimit: positiveInt("SANDBOX_CONTEXT_LIMIT", 200_000),
+    maxOutputTokens: positiveInt("SANDBOX_MAX_OUTPUT_TOKENS", 16384),
+    maxConcurrent: positiveInt("SANDBOX_MAX_CONCURRENT", 1),
+  },
   wikiSync: {
     repoUrl: process.env["WIKI_SYNC_REPO_URL"],
     cloneDir: optional("WIKI_SYNC_CLONE_DIR", "./data/wiki-sync/repo"),
@@ -261,9 +279,9 @@ export const config: Config = {
     // OpenRouter -- pin this explicit versioned slug, not an unversioned -latest alias (e.g.
     // deepseek/deepseek-flash-latest), which floats to whatever's newest and could silently
     // change behavior underneath a fixed price/config.
-    model: optional("WIKI_SYNC_MODEL", "deepseek/deepseek-v4.1-flash"),
+    model: wikiModel,
     // Fallback for the default vision model if neither OpenRouter nor the Pi registry has metadata.
-    contextLimit: positiveInt("WIKI_SYNC_CONTEXT_LIMIT", 800000),
+    contextLimit: wikiContextLimit,
     // A real per-turn output cap, not the model's full completion ceiling -- pi-ai falls back to
     // this value as the request's max_tokens whenever a call doesn't set its own (see
     // clampMaxTokensToContext), and it also becomes compaction's reserveTokens. Setting it to the

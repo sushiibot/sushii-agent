@@ -36,7 +36,7 @@ import {
   type ToolHosts,
   type TurnUsage,
 } from "./contracts.ts";
-import type { ImageAttachmentInput, ImageSink, KnownUsersSink, PendingInteractionSink } from "./tools/pendingSink.ts";
+import type { ImageAttachmentInput, ImageSink, KnownUsersSink, PendingInteractionSink, TurnResources } from "./tools/pendingSink.ts";
 import "./tools/pendingSink.ts";
 import { requestHistory, boundedToolOutput } from "./compaction/requestHistory.ts";
 import { buildUserNote } from "./prompt.ts";
@@ -135,6 +135,27 @@ export async function runLoop(
   messages: ModelMessage[],
   deps: LoopDeps,
   ctx: LoopRunContext,
+): Promise<LoopResult> {
+  const resources = new Map<string, unknown>();
+  const cleanups: Array<() => Promise<void> | void> = [];
+  const turnResources: TurnResources = {
+    get: <T>(key: string) => resources.get(key) as T | undefined,
+    set: (key, value) => resources.set(key, value),
+    delete: (key) => resources.delete(key),
+    onCleanup: (fn) => cleanups.push(fn),
+  };
+  try {
+    return await runTurn(messages, deps, ctx, turnResources);
+  } finally {
+    await Promise.allSettled(cleanups.reverse().map(async (cleanup) => cleanup()));
+  }
+}
+
+async function runTurn(
+  messages: ModelMessage[],
+  deps: LoopDeps,
+  ctx: LoopRunContext,
+  turnResources: TurnResources,
 ): Promise<LoopResult> {
   const maxIterations = deps.maxIterations ?? MAX_ITERATIONS;
   const contextRatio = deps.contextRatio ?? DEFAULT_CONTEXT_RATIO;
@@ -321,7 +342,7 @@ export async function runLoop(
       }, async (span) => {
         try {
           const toolCtx = {
-            ...ctx.toolContextBase, owner, turnId: turnBase, abortSignal: ctx.abortSignal,
+            ...ctx.toolContextBase, owner, turnId: turnBase, abortSignal: ctx.abortSignal, turnResources,
             outputBudget, pending: pendingSink, images: visionRejected ? undefined : imagesSink, knownUsers: knownUsersSink, reset: resetSink,
           } as ToolContext & Required<ToolHosts>;
           const result = await entry.execute(input, toolCtx);
@@ -348,7 +369,8 @@ export async function runLoop(
     const resultByCallId = new Map<string, string>();
     for (const group of [timeoutCalls, otherCalls]) {
       // Preserve draft order even if policy checks resolve out of order.
-      const width = group.some(c => c.toolName === "dispatch_local_task" || c.toolName === "memory" || toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
+      const width = group.some(c => c.toolName === "dispatch_local_task" || c.toolName === "memory" ||
+        c.toolName === "sandbox_agent" || toolByName.get(c.toolName)?.requiresHosts.includes("serverActions"))
         ? 1 : MAX_PARALLEL_TOOLS;
       for (let i = 0; i < group.length; i += width) {
         const results = await Promise.all(group.slice(i, i + width).map(runOne));

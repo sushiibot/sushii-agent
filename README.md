@@ -80,6 +80,35 @@ Optional integrations (see `src/config.ts`):
 - Web search: `EXA_API_KEY`
 - Telemetry: `OTEL_EXPORTER_OTLP_ENDPOINT`
 
+### Optional sandbox subagent
+
+Merge [docker-compose.sandbox.yml](docker-compose.sandbox.yml) into the bot's Compose project
+and set `SANDBOX_SOCKET_PATH=/ipc/sandbox.sock` on the bot to enable `sandbox_agent` for
+conversations on Discord, Slack, and Buzz. Auto-mod and background scans never receive it.
+Leave it unset to disable the tool. The bot needs access to the socket
+(default `0660`, root group). Keep bot credentials and all other mounts out of the sidecar.
+
+Pi runs in the bot process and sends selected file content to the configured model.
+`SANDBOX_MODEL` must support images and tool calls. It defaults to `WIKI_SYNC_MODEL`.
+The default context window is `SANDBOX_CONTEXT_LIMIT=200000` tokens, with up to
+`SANDBOX_MAX_OUTPUT_TOKENS=16384` tokens per reply. The bot admits one sandbox session per space.
+`SANDBOX_MAX_CONCURRENT=1` matches the single workspace available on each sidecar.
+Other spaces queue before downloading attachments. The five-minute session timer
+starts once the workspace is ready. Keep the sidecar in its own PID and IPC namespaces
+with Bun as PID 1 so cleanup can kill and reap all remaining workers.
+
+Call `sandbox_agent` with a `task` to run scripts, process logs, analyze data, or inspect
+documents and images in an isolated Linux workspace without network access. Optionally
+include inline text `files` with `name` and `content`. On Discord, `attachments` can also
+specify a `channel_id`, `message_id`, and optional list of exact `names`. The sandbox stages
+inputs under generated names in `/work/in/`. Across the session, both sources share a
+limit of five files, 25 MB each and 50 MB total.
+
+The default action, `run`, starts a session, steers a running task, or follows up using
+the same conversation and workspace. Use `check` to wait for results and `stop` to cancel
+and release the workspace. Wait until the subagent is idle to add files. Sessions close
+automatically when the parent turn ends or a session limit is reached.
+
 ### Models and troubleshooting
 
 The chat client now honors `OPENAI_BASE_URL`. Check existing overrides before upgrading. The

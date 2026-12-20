@@ -1,0 +1,17 @@
+# Only the supervisor and its local dependencies go into this image. Never pass bot secrets.
+FROM oven/bun:1.4.2-debian
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash util-linux poppler-utils ripgrep python3 python3-pil jq file unzip \
+    && command -v choom && command -v setpriv && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10002 worker \
+    && useradd --uid 10002 --gid 10002 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin worker \
+    && install -d -o root -g root -m 0755 /ipc /sandbox \
+    && ln -s /sandbox/current /work
+
+WORKDIR /app
+COPY src/sandbox/types.ts src/sandbox/workPath.ts src/sandbox/output.ts src/sandbox/sidecarServer.ts src/sandbox/sidecarMain.ts ./
+
+ENV NODE_ENV=production SANDBOX_JOB_UID=10002 SANDBOX_JOB_GID=10002
+CMD ["bun", "--no-env-file", "sidecarMain.ts"]

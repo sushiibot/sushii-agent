@@ -6,6 +6,7 @@ import type {
   PromptGuidance,
   RenderContext,
   ReplySegment,
+  SandboxHost,
   SurfaceCapabilities,
   SurfaceSession,
   ToolHosts,
@@ -83,6 +84,7 @@ export interface SlackSurfaceSessionOptions {
   /** This workspace's wiki as an `fs` root (read/search/list), when it feeds one. Omitted → no wiki
    *  tools, so wiki readability is scoped to whether the workspace is mapped to a wiki. */
   fsHost?: FsHost;
+  sandboxHost?: SandboxHost;
 }
 
 export class SlackSurfaceSession implements SurfaceSession {
@@ -101,7 +103,7 @@ export class SlackSurfaceSession implements SurfaceSession {
   }
 
   constructor(opts: SlackSurfaceSessionOptions) {
-    this.hosts = opts.fsHost ? { fs: opts.fsHost } : {};
+    this.hosts = { fs: opts.fsHost, sandbox: opts.sandboxHost };
     this.selfId = opts.selfId;
     this.selfName = opts.selfName;
     this.client = opts.client;

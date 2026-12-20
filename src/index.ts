@@ -14,6 +14,7 @@ import { secrets } from "./secrets.ts";
 import { openaiProvider } from "./agent/client.ts";
 import { createAgentCore } from "./core/agentCore.ts";
 import { createHookBus } from "./core/hooks.ts";
+import { createConfiguredSandboxHost } from "./sandbox/host.ts";
 import { createToolRegistry } from "./core/tools/registry.ts";
 import { SqliteConversationStore } from "./core/stores/conversationStore.ts";
 import { dirname, join } from "node:path";
@@ -60,6 +61,7 @@ async function main() {
   const hookBus = createHookBus();
   const model = Object.assign(openaiProvider(config.openaiModel), { contextLimit: config.openaiContextLimit }) as unknown as LanguageModelProvider;
   const tools = createToolRegistry();
+  const sandboxHost = createConfiguredSandboxHost();
   const compactor = createSummarizeFoldCompactor({ summarize: createModelSummarizer() });
   const core = createAgentCore({
     model,
@@ -88,6 +90,7 @@ async function main() {
     store,
     memory,
     hookBus,
+    sandboxHost,
     makeWikiSourceContext,
   });
   await client.login(discordBotToken);
@@ -97,8 +100,8 @@ async function main() {
   startWikiSyncScheduler(makeWikiSourceContext);
 
   // Second surface: buzz. A separate AgentCore instance sharing the same store/memory/tools/model,
-  // but with a plain buzz behavior (no Discord tokens) and a hookless bus — the Discord-host tools
-  // gate off (hosts:{}), so it runs the portable toolset. Disabled unless BUZZ_PRIVATE_KEY is set.
+  // but with a plain buzz behavior (no Discord tokens) and its own hooks. It runs the portable
+  // toolset, including the sandbox when configured. Disabled unless BUZZ_PRIVATE_KEY is set.
   // One key can serve multiple communities: one poll loop per relay URL, each with its own cursor
   // and memory space (communities are host-scoped and isolated), all sharing the one buzzCore.
   if (secrets.BUZZ_PRIVATE_KEY) {
@@ -133,6 +136,7 @@ async function main() {
           displayName: config.buzz.displayName,
           relayLabel: key,
           fsHost,
+          sandboxHost,
           progress: buzzProgress,
         });
       } catch (err) {
@@ -180,6 +184,7 @@ async function main() {
         teamId,
         progress: slackProgress,
         fsHost: slackFsHost,
+        sandboxHost,
       });
 
       superviseSlackApp(slackApp, slack.receiver, { logger });

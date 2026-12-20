@@ -1,10 +1,8 @@
 import { join } from "node:path";
-import { type Span, SpanStatusCode } from "@opentelemetry/api";
 import { config } from "../../config.ts";
 import { getLogger } from "../../logger.ts";
 import { secrets } from "../../secrets.ts";
-import { tracer } from "../../telemetry.ts";
-import { assertExactTools, autoCompactionSettings, maxOutputTokensFor, resolveModelInfo } from "./piShared.ts";
+import { assertExactTools, autoCompactionSettings, createSessionSpans, maxOutputTokensFor, resolveModelInfo } from "./piShared.ts";
 import { wikiContext, wikiToolPolicy } from "./toolPolicy.ts";
 import { createEmbedAttachmentTool } from "./embedTool.ts";
 import type { WikiRepo } from "./git.ts";
@@ -44,100 +42,6 @@ function logSessionEvent(log: ReturnType<typeof getLogger>, event: AgentSessionE
       if (event.message.role === "assistant") log.info({ reason: event.message.stopReason }, "turn done");
       break;
   }
-}
-
-/**
- * Mirrors session events into OTel child spans nested under the caller's active span (the
- * "invoke_agent" span from sweep.ts, via ambient AsyncLocalStorage context -- no context
- * threading needed here). A span only exports once it *ends*, so the still-open parent span
- * alone gives no in-flight visibility; per-turn and per-tool-call spans do, since each closes
- * and exports within seconds even while the sweep as a whole is still running.
- *
- * Span/attribute names follow the OpenTelemetry GenAI semantic conventions (still
- * "Development" stability as of this writing -- see
- * github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-spans.md
- * and gen-ai-agent-spans.md): a "chat" span per model turn, an "execute_tool" span per tool
- * call. The spec has no concept of a "turn" as distinct from "chat" -- one chat span per model
- * completion is the closest standard fit for what this harness calls a turn.
- *
- * Deliberately excludes prompt/completion/tool-argument content from span attributes (sizes
- * only). Logs follow the same rule.
- */
-function createSessionSpans() {
-  const toolSpans = new Map<string, Span>();
-  let turnSpan: Span | null = null;
-
-  function endTurn(usage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined, finishReason: string, isError: boolean): void {
-    if (!turnSpan) return;
-    turnSpan.setAttribute("gen_ai.response.finish_reasons", [finishReason]);
-    if (usage) {
-      turnSpan.setAttribute("gen_ai.usage.input_tokens", usage.input + usage.cacheRead + usage.cacheWrite);
-      turnSpan.setAttribute("gen_ai.usage.cache_read.input_tokens", usage.cacheRead);
-      turnSpan.setAttribute("gen_ai.usage.cache_creation.input_tokens", usage.cacheWrite);
-      turnSpan.setAttribute("gen_ai.usage.output_tokens", usage.output);
-    }
-    if (isError) {
-      turnSpan.setAttribute("error.type", "_OTHER");
-      turnSpan.setStatus({ code: SpanStatusCode.ERROR });
-    }
-  }
-
-  return {
-    handle(event: AgentSessionEvent): void {
-      switch (event.type) {
-        case "turn_start":
-          turnSpan = tracer.startSpan(`chat ${config.wikiSync.model}`, {
-            attributes: {
-              "gen_ai.operation.name": "chat",
-              "gen_ai.request.model": config.wikiSync.model,
-              "gen_ai.provider.name": config.wikiSync.model.includes("/") ? config.wikiSync.model.split("/")[0] : "openrouter",
-            },
-          });
-          break;
-        case "turn_end":
-          // Pi need not forward terminal stream updates. The final assistant message
-          // carries usage for both successful and failed completions.
-          if (event.message.role === "assistant") {
-            const { usage, stopReason } = event.message;
-            endTurn(usage, stopReason, stopReason === "error" || stopReason === "aborted");
-          }
-          turnSpan?.end();
-          turnSpan = null;
-          break;
-        case "tool_execution_start":
-          toolSpans.set(
-            event.toolCallId,
-            tracer.startSpan("execute_tool", {
-              attributes: {
-                "gen_ai.operation.name": "execute_tool",
-                "gen_ai.tool.name": event.toolName,
-                "gen_ai.tool.call.id": event.toolCallId,
-              },
-            }),
-          );
-          break;
-        case "tool_execution_end": {
-          const span = toolSpans.get(event.toolCallId);
-          if (span) {
-            if (event.isError) {
-              span.setAttribute("error.type", "_OTHER");
-              span.setStatus({ code: SpanStatusCode.ERROR });
-            }
-            span.end();
-            toolSpans.delete(event.toolCallId);
-          }
-          break;
-        }
-      }
-    },
-    /** Safety net: closes any span left open by an error path that skips its matching *_end event. */
-    endAll(): void {
-      turnSpan?.end();
-      turnSpan = null;
-      for (const span of toolSpans.values()) span.end();
-      toolSpans.clear();
-    },
-  };
 }
 
 export interface WikiSyncRunResult {
@@ -331,7 +235,7 @@ export async function runWikiSyncSession(opts: { repo: WikiRepo; prompt: string;
   assertExactTools(session, WIKI_SYNC_TOOLS, "wiki-sync");
 
   const eventLog = sessionLogger.child({ wikiId: opts.wikiId });
-  const spans = createSessionSpans();
+  const spans = createSessionSpans(config.wikiSync.model, new Set(WIKI_SYNC_TOOLS));
   let finalText = "";
   let stopReason: string | undefined;
   let turns = 0;

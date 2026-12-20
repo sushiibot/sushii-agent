@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentReply, AgentTurnResult, InboundMessage, SurfaceSession } from "../../core/contracts.ts";
+import type { AgentReply, AgentTurnResult, InboundMessage, SandboxHost, SurfaceSession } from "../../core/contracts.ts";
 import { startBuzzSurface, type CursorStore, type ServerContextStore } from "./gateway.ts";
 import type { BuzzChannel, BuzzChannelType, BuzzClient, BuzzEvent, BuzzSendResult, PresenceStatus } from "./buzzClient.ts";
 import type { AgentCore } from "../../core/contracts.ts";
@@ -86,6 +86,18 @@ function memServerContext(initial: string | null = null): ServerContextStore & {
 }
 
 describe("startBuzzSurface subscription", () => {
+  test("the configured sandbox reaches Buzz turns without a wiki or Discord host", async () => {
+    const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
+    const sandboxHost = {} as SandboxHost;
+    const surface = startBuzzSurface({
+      core: fakeCore(inbounds), client: fakeClient([event()], []), cursor: memCursor(), serverContext: memServerContext(), sandboxHost,
+    });
+    await tick();
+    surface.stop();
+    expect(inbounds[0].session.hosts.sandbox).toBe(sandboxHost);
+    expect(inbounds[0].session.hosts.discord).toBeUndefined();
+  });
+
   test("builds an InboundMessage from a mention and replies via the client", async () => {
     const inbounds: { inbound: InboundMessage; session: SurfaceSession }[] = [];
     const sends: { channelId: string; content: string; replyToId?: string }[] = [];

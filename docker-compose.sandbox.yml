@@ -1,0 +1,41 @@
+# Merge with the bot's Compose file. Never give the sidecar an env_file or bot credentials.
+services:
+  bot:
+    environment:
+      SANDBOX_SOCKET_PATH: /ipc/sandbox.sock
+    volumes:
+      - sandbox-ipc:/ipc:ro
+
+  sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    environment:
+      SANDBOX_JOB_UID: "10002"
+      SANDBOX_JOB_GID: "10002"
+      SANDBOX_SOCKET_MODE: "0660"
+    network_mode: none
+    ipc: private
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE, KILL]
+    security_opt: ["no-new-privileges:true"]
+    # Bun must be PID 1 to kill and reap every worker in this private PID namespace.
+    init: false
+    sysctls:
+      kernel.shmmni: 0
+      kernel.msgmni: 0
+      kernel.sem: "0 0 0 0"
+    restart: unless-stopped
+    pids_limit: 256
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - /sandbox:rw,noexec,nosuid,nodev,size=512m,mode=0711
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    volumes:
+      - sandbox-ipc:/ipc
+
+volumes:
+  sandbox-ipc:

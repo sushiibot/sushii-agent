@@ -9,6 +9,14 @@ export interface PendingInteractionSink {
   push(pending: PendingInteraction): void;
 }
 
+/** Shared only by tool calls within a single runLoop invocation. */
+export interface TurnResources {
+  get<T>(key: string): T | undefined;
+  set(key: string, value: unknown): void;
+  delete(key: string): void;
+  onCleanup(fn: () => Promise<void> | void): void;
+}
+
 /** Same problem for inspect_image: live image URLs need to reach the next model turn as
  *  attachments, not as text content. */
 export type ImageAttachmentInput = string | { url: string; label?: string };
@@ -28,6 +36,7 @@ export interface KnownUsersSink {
 // know these exist.
 declare module "../contracts.ts" {
   interface ToolContext {
+    turnResources?: TurnResources;
     autoMod?: boolean;
     /** Per-call character limit, so paginated tools can stop at an accurate continuation. */
     outputBudget?: number;

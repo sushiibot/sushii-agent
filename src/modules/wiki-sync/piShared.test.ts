@@ -1,5 +1,21 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { assertExactTools, autoCompactionSettings, clearOpenRouterCatalog, maxOutputTokensFor, openRouterCatalog, reserveTokensFor, resolveModelInfo } from "./piShared.ts";
+import { tracer } from "../../telemetry.ts";
+import { assertExactTools, autoCompactionSettings, clearOpenRouterCatalog, createSessionSpans, maxOutputTokensFor, openRouterCatalog, reserveTokensFor, resolveModelInfo } from "./piShared.ts";
+
+test("Pi tool spans allow only registered names before tool validation", () => {
+  const start = spyOn(tracer, "startSpan");
+  const spans = createSessionSpans("model", new Set(["read"]));
+  try {
+    for (const [index, toolName] of ["read", "private-file-content"].entries()) {
+      spans.handle({ type: "tool_execution_start", toolName, toolCallId: String(index), args: {} });
+    }
+    expect(start.mock.calls.map(([, opts]) => opts?.attributes?.["gen_ai.tool.name"])).toEqual(["read", "unknown"]);
+    expect(JSON.stringify(start.mock.calls)).not.toContain("private-file-content");
+  } finally {
+    spans.endAll();
+    start.mockRestore();
+  }
+});
 
 const catalog = {
   data: [
