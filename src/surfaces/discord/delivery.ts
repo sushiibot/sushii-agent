@@ -3,6 +3,8 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ContainerBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
   MessageFlags,
   SeparatorBuilder,
   SeparatorSpacingSize,
@@ -14,6 +16,7 @@ import {
 } from "discord.js";
 import { getLogger } from "../../logger.ts";
 import { STOP_BTN_PREFIX } from "./buttonIds.ts";
+import type { Diagram } from "./mermaid.ts";
 import { formatToolArg } from "./footer.ts";
 
 const logger = getLogger("surfaces/discord/delivery");
@@ -63,12 +66,27 @@ export function parseElements(text: string): RawElement[] {
   return elements;
 }
 
-export function buildComponentMessages(text: string): MessageCreateOptions[] {
-  const elements = parseElements(text);
+export function buildComponentMessages(text: string | (string | Diagram)[]): MessageCreateOptions[] {
+  const parts = typeof text === "string" ? [text] : text;
+  const elements: (RawElement | Diagram)[] = [];
+  for (const part of parts) {
+    if (typeof part !== "string") {
+      elements.push(part);
+    } else if (parts.length === 1) {
+      elements.push(...parseElements(part));
+    } else {
+      // Preserve dividers next to diagrams. Only flush() knows the message boundaries.
+      for (const [i, section] of part.split(/^---\r?$/m).entries()) {
+        if (i > 0) elements.push({ kind: "separator" });
+        elements.push(...parseElements(section));
+      }
+    }
+  }
   const messages: MessageCreateOptions[] = [];
 
   // Track inner components separately so we can drop trailing separators cleanly
-  type Inner = TextDisplayBuilder | SeparatorBuilder;
+  type Inner = TextDisplayBuilder | SeparatorBuilder | MediaGalleryBuilder;
+  let files: { name: string; attachment: Buffer }[] = [];
   let inner: Inner[] = [];
   let charCount = 0;
 
@@ -80,15 +98,23 @@ export function buildComponentMessages(text: string): MessageCreateOptions[] {
     const container = new ContainerBuilder();
     for (const c of inner) {
       if (c instanceof TextDisplayBuilder) container.addTextDisplayComponents(c);
-      else container.addSeparatorComponents(c as SeparatorBuilder);
+      else if (c instanceof MediaGalleryBuilder) container.addMediaGalleryComponents(c);
+      else container.addSeparatorComponents(c);
     }
-    messages.push({ components: [container], flags: MessageFlags.IsComponentsV2 });
+    messages.push({ components: [container], flags: MessageFlags.IsComponentsV2, ...(files.length ? { files } : {}) });
+    files = [];
     inner = [];
     charCount = 0;
   };
 
   for (const el of elements) {
-    if (el.kind === "separator") {
+    if (el.kind === "diagram") {
+      if (inner.length >= MAX_COMPONENTS) flush();
+      files.push({ name: el.name, attachment: el.attachment });
+      inner.push(new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder().setURL(`attachment://${el.name}`).setDescription(el.description),
+      ));
+    } else if (el.kind === "separator") {
       if (inner.length === 0) continue; // skip leading separator in a new container
       if (inner.length >= MAX_COMPONENTS - 1) { flush(); continue; }
       inner.push(new SeparatorBuilder({ divider: true, spacing: SeparatorSpacingSize.Small }));

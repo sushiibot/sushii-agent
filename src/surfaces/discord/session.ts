@@ -6,8 +6,8 @@ import {
   MessageFlags,
   TextDisplayBuilder,
   type Client,
-  type MessageCreateOptions,
   type DMChannel,
+  PermissionFlagsBits,
   type ThreadChannel,
 } from "discord.js";
 import type {
@@ -16,7 +16,6 @@ import type {
   ConversationRef,
   DeliveryMeta,
   PendingInteraction,
-  ReplySegment,
   SurfaceCapabilities,
   SurfaceSession,
   ToolHosts,
@@ -25,6 +24,7 @@ import type {
 import { ASK_BTN_PREFIX, FEEDBACK_BTN_PREFIX } from "./buttonIds.ts";
 import { appendFeedbackButtons, buildComponentMessages, buildTextDisplayContainer, ToolProgressTracker } from "./delivery.ts";
 import { rememberPrompt } from "./buttonIds.ts";
+import { splitDiagrams } from "./mermaid.ts";
 import { renderFooter } from "./footer.ts";
 import { DiscordPlatformRenderer } from "./render.ts";
 
@@ -39,12 +39,6 @@ const DISCORD_CAPABILITIES: SurfaceCapabilities = {
   typing: true,
   replyTo: true,
 };
-
-function segmentsToText(segments: ReplySegment[], renderer: DiscordPlatformRenderer, guildId: string, emojiMap?: Record<string, string>): string {
-  return segments
-    .map((s) => (s.kind === "separator" ? "\n---\n" : renderer.renderText(s.text, { spaceId: guildId, emojiMap })))
-    .join("");
-}
 
 export interface DiscordSurfaceSessionOptions {
   client: Client<true>;
@@ -115,12 +109,19 @@ export class DiscordSurfaceSession implements SurfaceSession {
   async deliver(reply: AgentReply): Promise<{ messageId?: string }> {
     if (!reply.interim) await this.toolTracker?.reset();
 
-    const text = segmentsToText(reply.segments, this.renderer, this.guildId, this.emojiMap);
+    const text = reply.segments.map(s => s.kind === "separator" ? "\n---\n" : s.text).join("");
     const footer = reply.interim ? "" : renderFooter(reply.usage, this.toolTracker ? [] : reply.toolTrace);
-    const full = footer ? (text ? `${text}\n${footer}` : footer) : text;
-    if (!full) return {};
+    if (!text && !footer) return {};
 
-    const componentMsgs: MessageCreateOptions[] = buildComponentMessages(full);
+    const canEmbed = /`{3,} *mermaid/i.test(text) &&
+      (!("permissionsFor" in this.thread) || this.thread.permissionsFor(this.selfId)?.has(PermissionFlagsBits.AttachFiles));
+    const parts = canEmbed ? await splitDiagrams(text) : [text];
+    const rendered = parts.map(part => typeof part === "string"
+      ? this.renderer.renderText(part, { spaceId: this.guildId, emojiMap: this.emojiMap })
+      : part);
+    // splitDiagrams always ends with the remaining text, even after a final image.
+    if (footer) rendered[rendered.length - 1] += `\n${footer}`;
+    const componentMsgs = buildComponentMessages(rendered);
     if (!reply.interim && this.attachFeedback && !reply.stoppedEarly) {
       appendFeedbackButtons(componentMsgs, this.thread.id, FEEDBACK_BTN_PREFIX);
     }

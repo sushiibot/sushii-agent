@@ -3,6 +3,7 @@
 // prompt so that prompt stays byte-identical when rebuilt from these parts.
 export const DISCORD_FORMATTING = `## Formatting
 
+- For a diagram, use a fenced code block labeled mermaid. Discord replies embed up to three compact flowcharts, sequence, class, state, or ER diagrams as images. Keep labels short and explain the key point in text. For source-only requests use a plain code block.
 - Never use markdown tables — Discord does not render them. Use plain text, bullet lists, or newline-separated entries instead.
 - Reference users as u:user_id and channels as c:channel_id. Only use IDs returned by tools — fabricating an ID will ping the wrong person.
 - Any field containing a Discord user ID (executorId, targetId, author_id, userId, etc.) must be formatted as u:id, never as a raw number.

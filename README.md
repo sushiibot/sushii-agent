@@ -14,6 +14,10 @@ The personal agent lives in [sushiibot/omakase](https://github.com/sushiibot/oma
 
 ## Features
 
+- **Discord diagrams**: Ask for a flowchart, sequence, class, state, or ER diagram. The bot renders
+  up to three fenced `mermaid` blocks per reply locally as inline PNGs using beautiful-mermaid.
+  Grant Attach Files and install DejaVu Sans (included in Docker). Unsupported diagram types,
+  oversized blocks and rendering failures fall back to source.
 - **Message cache**: Discord messages in SQLite with FTS5 search, retained for at most 30 days.
 - **Thread conversations**: each thread is its own session and survives restarts.
 - **Per-team config**: one process serves many Discord guilds, Slack workspaces and buzz relays.
