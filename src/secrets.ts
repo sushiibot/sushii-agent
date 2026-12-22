@@ -17,7 +17,6 @@ const schema = z.object({
   SLACK_APP_TOKEN: optional,
   BUZZ_PRIVATE_KEY: optional,
   GRAFANA_API_TOKEN: optional,
-  LINEAR_API_KEY: optional,
   LOCAL_DISPATCH_TOKEN: optional,
 });
 
@@ -39,13 +38,6 @@ export function readSecret(name: string, env: NodeJS.ProcessEnv = process.env): 
 /** Adds a value derived at runtime (e.g. an encoded auth header) to log scrubbing. */
 export function registerSecretValue(value: string): void {
   extraValues.add(value);
-}
-
-/** For secrets whose env var name comes from runtime config: reads it and adds the value to log scrubbing. */
-export function readDynamicSecret(name: string): string | undefined {
-  const value = readSecret(name);
-  if (value) registerSecretValue(value);
-  return value;
 }
 
 export function loadSecrets(env: NodeJS.ProcessEnv = process.env): Secrets {

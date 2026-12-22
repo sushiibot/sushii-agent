@@ -29,14 +29,12 @@ export interface Config {
    *  (default deny). See loadPrincipals below and orchestration/principals.ts. */
   principals: Record<string, PrincipalConfig>;
   /** Team grouping (team id → its spaces + per-team scoping), hand-maintained in teams.json
-   *  (path via TEAMS_PATH). Empty/unset → unconfigured; ops-triage Linear routing falls through
-   *  to the global default. See orchestration/teams.ts. */
+   *  (path via TEAMS_PATH). Empty/unset → unconfigured. See orchestration/teams.ts. */
   teams: Record<string, TeamConfig>;
   sushiiMcpUrl: string | undefined;
   /** Seeds the synthesized owner principal when principals.json is absent (see resolveOwnerPrincipals),
    *  and drives owner-DM routing in the Discord gateway. Does not itself gate any tool. */
   ownerDiscordId: string | undefined;
-  linearTeamId: string | undefined;
   /** Grafana's own HTTP API — Loki/Tempo aren't independently reachable from sushii-agent's deploy host, so every log/trace query goes through Grafana's datasource-proxy at this base URL. */
   grafanaBaseUrl: string | undefined;
   discordOAuthClientId: string | undefined;
@@ -251,7 +249,6 @@ export const config: Config = {
   teams: loadedTeams,
   sushiiMcpUrl: process.env["SUSHII_MCP_URL"],
   ownerDiscordId: process.env["OWNER_DISCORD_ID"],
-  linearTeamId: process.env["LINEAR_TEAM_ID"],
   grafanaBaseUrl: process.env["GRAFANA_BASE_URL"],
   discordOAuthClientId: process.env["DISCORD_OAUTH_CLIENT_ID"],
   discordOAuthRedirectUri: process.env["DISCORD_OAUTH_REDIRECT_URI"],

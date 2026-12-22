@@ -15,7 +15,7 @@ export interface SpaceConfigView {
 }
 
 export interface TeamConfigView {
-  team?: { id: string; owner?: string; trustedMembers: string[]; linear: string; wiki?: string; trustSpaceMembers: boolean };
+  team?: { id: string; owner?: string; trustedMembers: string[]; wiki?: string; trustSpaceMembers: boolean };
   spaces: SpaceConfigView[];
 }
 
@@ -99,7 +99,6 @@ function buildTeamView(team: Team, stats: SpaceStats, detailed: boolean): TeamCo
       trustedMembers: Object.entries(team.members ?? {})
         .filter(([id, m]) => m.trusted && id !== owner)
         .map(([id]) => id),
-      linear: team.linear ? `team ${team.linear.teamId}` : "(default)",
       wiki: team.wiki?.wikiId,
       trustSpaceMembers: team.trustSpaceMembers === true,
     },
@@ -108,7 +107,7 @@ function buildTeamView(team: Team, stats: SpaceStats, detailed: boolean): TeamCo
 }
 
 /** The config of the team owning (surface, spaceId), or of that space alone when it has no team.
- *  Never includes secrets: a Linear account shows only its team id. `detailed` gates auto-mod
+ *  Never includes secrets. `detailed` gates auto-mod
  *  internals and MCP bridge user ids — false outside a private context, since an authorized caller
  *  may run this in a public channel where posting mod-evasion details to moderated users is unsafe. */
 export function resolveTeamConfig(surface: string, spaceId: string, stats: SpaceStats, detailed = false): TeamConfigView {
@@ -143,7 +142,6 @@ export function renderTeamConfig(view: TeamConfigView, current: { surface: strin
     lines.push(`Team: ${view.team.id}`);
     if (view.team.owner) lines.push(`- owner: ${view.team.owner}`);
     lines.push(`- trusted members (besides owner): ${list(view.team.trustedMembers)}`);
-    lines.push(`- linear: ${view.team.linear}`);
     if (view.team.wiki) lines.push(`- wiki: ${view.team.wiki}`);
     lines.push(`- trust space members (slack/buzz): ${view.team.trustSpaceMembers ? "yes" : "no"}`);
   } else {

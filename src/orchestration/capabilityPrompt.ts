@@ -63,7 +63,7 @@ export function renderCapabilityMap(tools: Set<string>): string | undefined {
  *  map, the team, and ops when its tools are present. */
 export function buildCapabilitySections(t: CapabilityTurn): string | undefined {
   const tools = new Set(t.tools);
-  const ops = tools.has("search_logs") || tools.has("file_linear_issue") ? buildOpsTriagePromptSection() : undefined;
+  const ops = tools.has("search_logs") ? buildOpsTriagePromptSection() : undefined;
   const team = buildTeamSection(t);
   const parts = [renderCapabilityMap(tools), team, ops].filter((s): s is string => !!s);
   return parts.length ? parts.join("\n\n") : undefined;

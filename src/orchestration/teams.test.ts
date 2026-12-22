@@ -11,12 +11,11 @@ const TEAMS: Record<string, TeamConfig> = {
       { surface: "slack", spaceId: "T000TEAMA0" },
     ],
     wiki: { wikiId: "1000000000000000001" },
-    linear: { apiKeyEnv: "DREAM_LINEAR_API_KEY", teamId: "DREAM" },
     members: { "member-a": { trusted: true }, "member-b": { trusted: false } },
   },
   other: {
     spaces: [{ surface: "discord", spaceId: "1000000000000000002" }],
-    // no linear — falls through to the default elsewhere; no members either
+    // no members
   },
 };
 
@@ -111,27 +110,6 @@ describe("parseTeams: space wiki fields", () => {
     expect(() =>
       parseTeams({ a: { spaces: [{ surface: "discord", spaceId: "g1", statusChannelId: 123 }] } }),
     ).toThrow(/statusChannelId must be a string/);
-  });
-});
-
-describe("parseTeams: linear shape", () => {
-  test("accepts {teamId, apiKeyEnv}", () => {
-    const out = parseTeams({ a: { spaces: [], linear: { teamId: "ENG", apiKeyEnv: "ENG_LINEAR_API_KEY" } } });
-    expect(out["a"]?.linear).toEqual({ teamId: "ENG", apiKeyEnv: "ENG_LINEAR_API_KEY" });
-  });
-
-  test("rejects a literal apiKey", () => {
-    expect(() => parseTeams({ a: { spaces: [], linear: { teamId: "ENG", apiKey: "literal-key" } } })).toThrow(
-      /linear\.apiKey is not allowed — use linear\.apiKeyEnv instead/,
-    );
-  });
-
-  test("rejects linear missing teamId", () => {
-    expect(() => parseTeams({ a: { spaces: [], linear: { apiKeyEnv: "X" } } })).toThrow(/\.linear must be/);
-  });
-
-  test("rejects a non-string apiKeyEnv", () => {
-    expect(() => parseTeams({ a: { spaces: [], linear: { teamId: "ENG", apiKeyEnv: 123 } } })).toThrow(/apiKeyEnv must be a string/);
   });
 });
 

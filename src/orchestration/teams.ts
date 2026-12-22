@@ -1,8 +1,7 @@
 // Team concept: an admin-declared grouping of one team's spaces (a Discord guild, a Slack
-// team, a buzz relay) plus its per-team scoping (its own Linear account, its wiki reference),
+// team, a buzz relay) plus its per-team scoping (its wiki, its trusted members),
 // hand-maintained in teams.json (path via TEAMS_PATH, mirroring PRINCIPALS_PATH). The
-// file IS the source of truth — no discovery. Resolves (surface, spaceId) → team for
-// per-scope ops-triage (Linear) routing.
+// file IS the source of truth — no discovery. Resolves (surface, spaceId) → team.
 //
 // HARD WALL: this module MUST NOT be reachable from the memory-scope path (banks.ts / agentCore's
 // memoryScope). A team groups multiple surfaces; if a memory spaceId resolved through it,
@@ -32,19 +31,11 @@ export interface TeamSpace {
  *  scoped to this team's spaces. Deliberately flat — no per-capability granularity. */
 export type TeamMembers = Record<string, { trusted?: boolean }>;
 
-/** A team's Linear account. `apiKeyEnv` names the env var read at resolve time (linear.ts). */
-export interface TeamLinear {
-  teamId: string;
-  apiKeyEnv?: string;
-}
-
 /** Raw per-team entry as it appears in teams.json (keyed by team id). */
 export interface TeamConfig {
   spaces: TeamSpace[];
   /** The wiki this team owns; spaces feed and/or read it through their own `wiki` role. */
   wiki?: { wikiId: string };
-  /** This team's own Linear account. Absent → ops-triage falls through to the default (SUSHI). */
-  linear?: TeamLinear;
   /** Authorized principals in this team, keyed by principalId. */
   members?: TeamMembers;
   /** Applies only to this team's non-Discord spaces; enforced by isAuthorized (trust, not entry). */
@@ -55,7 +46,6 @@ export interface Team {
   id: string;
   spaces: TeamSpace[];
   wiki?: { wikiId: string };
-  linear?: TeamLinear;
   members?: TeamMembers;
   trustSpaceMembers?: boolean;
 }
@@ -183,21 +173,6 @@ function normalizeSpaceId(surface: string, spaceId: string): string {
     : spaceId;
 }
 
-function parseLinear(id: string, linearRaw: unknown): TeamLinear | undefined {
-  if (linearRaw === undefined) return undefined;
-  if (!isPlainObject(linearRaw) || !isNonEmptyString(linearRaw["teamId"])) {
-    throw new Error(`teams: "${id}".linear must be {teamId: string, apiKeyEnv?: string}`);
-  }
-  if (linearRaw["apiKey"] !== undefined) {
-    throw new Error(`teams: "${id}".linear.apiKey is not allowed — use linear.apiKeyEnv instead`);
-  }
-  const apiKeyEnvRaw = linearRaw["apiKeyEnv"];
-  if (apiKeyEnvRaw !== undefined && !isNonEmptyString(apiKeyEnvRaw)) {
-    throw new Error(`teams: "${id}".linear.apiKeyEnv must be a string`);
-  }
-  return { teamId: linearRaw["teamId"], apiKeyEnv: apiKeyEnvRaw };
-}
-
 /** Validate + normalize the raw teams.json shape, called at config load. Buzz spaceIds are
  *  normalized the same way as the relay poll loop's cursor key, so `buzz:wss://Relay.Example/` and
  *  `buzz:https://relay.example` collide as the same space instead of silently splitting one
@@ -262,7 +237,6 @@ export function parseTeams(raw: unknown): Record<string, TeamConfig> {
     out[id] = {
       spaces,
       wiki: entryRaw["wiki"] as TeamConfig["wiki"],
-      linear: parseLinear(id, entryRaw["linear"]),
       members,
       trustSpaceMembers: trustSpaceMembersRaw as boolean | undefined,
     };
@@ -278,7 +252,6 @@ function toTeam(id: string, entry: TeamConfig | undefined): Team {
     id,
     spaces: entry?.spaces ?? [],
     wiki: entry?.wiki,
-    linear: entry?.linear,
     members: entry?.members,
     trustSpaceMembers: entry?.trustSpaceMembers,
   };

@@ -1,10 +1,9 @@
-// Owner-only observability/triage tools. Grafana/Loki/Tempo and Linear are plain HTTP — no
+// Owner-only observability/triage tools. Grafana/Loki/Tempo are plain HTTP — no
 // discord.js, no host needed. Owner-gating is a RUNTIME check against the principal registry (any
 // linked identity of the owner, on any surface).
 import type { ToolEntry, ToolContext } from "../../contracts.ts";
 import { resolvePrincipal } from "../../../orchestration/principals.ts";
 import { queryLoki, queryTempo, getTraceById } from "../../../modules/ops-triage/grafana.ts";
-import { linearFor } from "../../../modules/ops-triage/linear.ts";
 
 /** Denial string, or undefined when the caller resolves (on THIS surface) to the owner principal. */
 function requireOwner(ctx: ToolContext): string | undefined {
@@ -80,73 +79,4 @@ export const getTraceEntry: ToolEntry = {
   },
 };
 
-export const fileLinearIssueEntry: ToolEntry = {
-  name: "file_linear_issue",
-  definition: {
-    name: "file_linear_issue",
-    description: "File a Linear issue for a diagnosed bug or improvement. Owner-only.",
-    parameters: {
-      type: "object",
-      properties: {
-        title: { type: "string", description: "Short issue title." },
-        description: { type: "string", description: "Full issue body." },
-        repo_label: { type: "string", description: "Which repo this belongs to." },
-      },
-      required: ["title", "description", "repo_label"],
-    },
-  },
-  requiresHosts: [],
-  async execute(input, ctx) {
-    const denied = requireOwner(ctx);
-    if (denied) return { content: denied };
-    const linear = linearFor(ctx.space.surface, ctx.space.spaceId);
-    const issue = await linear.createTriageIssue(input.title as string, input.description as string, input.repo_label as string);
-    return { content: `Filed ${issue.identifier}: ${issue.title} — ${issue.url}` };
-  },
-};
-
-export const getIssueStatusEntry: ToolEntry = {
-  name: "get_issue_status",
-  definition: {
-    name: "get_issue_status",
-    description: "Look up a previously filed Linear issue's current status. Owner-only.",
-    parameters: {
-      type: "object",
-      properties: { issue_id: { type: "string", description: "The Linear issue identifier or URL." } },
-      required: ["issue_id"],
-    },
-  },
-  requiresHosts: [],
-  async execute(input, ctx) {
-    const denied = requireOwner(ctx);
-    if (denied) return { content: denied };
-    const status = await linearFor(ctx.space.surface, ctx.space.spaceId).fetchIssueStatus(input.issue_id as string);
-    return { content: `${status.identifier}: ${status.title}\nstate: ${status.state} | assignee: ${status.assignee} | updated: ${status.updatedAt.toISOString()}\n${status.url}` };
-  },
-};
-
-export const listTriagedIssuesEntry: ToolEntry = {
-  name: "list_triaged_issues",
-  definition: {
-    name: "list_triaged_issues",
-    description: "List recently filed Linear issues, optionally filtered by repo and/or state. Owner-only.",
-    parameters: {
-      type: "object",
-      properties: {
-        repo_label: { type: "string", description: "Filter to issues labeled for this repo." },
-        state: { type: "string", description: "Filter by workflow state." },
-      },
-      required: [],
-    },
-  },
-  requiresHosts: [],
-  async execute(input, ctx) {
-    const denied = requireOwner(ctx);
-    if (denied) return { content: denied };
-    const issues = await linearFor(ctx.space.surface, ctx.space.spaceId).listTriageIssues(input.repo_label as string | undefined, input.state as string | undefined);
-    if (issues.length === 0) return { content: "(no matching issues)" };
-    return { content: issues.map((i) => `${i.identifier} [${i.state}] ${i.title} — ${i.url}`).join("\n") };
-  },
-};
-
-export const OPS_TRIAGE_TOOL_ENTRIES: ToolEntry[] = [searchLogsEntry, getTraceEntry, fileLinearIssueEntry, getIssueStatusEntry, listTriagedIssuesEntry];
+export const OPS_TRIAGE_TOOL_ENTRIES: ToolEntry[] = [searchLogsEntry, getTraceEntry];

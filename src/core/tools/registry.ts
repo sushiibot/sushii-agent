@@ -42,7 +42,6 @@ const AUTOMOD_EXCLUDED = new Set([
 ]);
 const EXA_TOOLS = new Set(["web_search", "fetch_url_content"]);
 const GRAFANA_TOOLS = new Set(["search_logs", "get_trace"]);
-const LINEAR_TOOLS = new Set(["file_linear_issue", "get_issue_status", "list_triaged_issues"]);
 
 /** Config-key gates, resolved once per `resolve()` call rather than baked into the class — lets
  *  a caller (tests, U4's wiring) supply availability directly instead of the registry reaching
@@ -50,7 +49,6 @@ const LINEAR_TOOLS = new Set(["file_linear_issue", "get_issue_status", "list_tri
 export interface ToolAvailability {
   exa: boolean;
   grafanaBaseUrl: boolean;
-  linear: boolean;
   localDispatch: boolean;
 }
 
@@ -58,7 +56,6 @@ function defaultAvailability(): ToolAvailability {
   return {
     exa: !!secrets.EXA_API_KEY,
     grafanaBaseUrl: !!config.grafanaBaseUrl,
-    linear: !!(secrets.LINEAR_API_KEY && config.linearTeamId),
     localDispatch: !!secrets.LOCAL_DISPATCH_TOKEN,
   };
 }
@@ -95,9 +92,8 @@ export class CoreToolRegistry implements ToolRegistry {
       .filter((entry) => autoMod || !AUTO_MOD_ONLY_TOOLS.has(entry.name))
       .filter((entry) => moderationOn || autoMod || !MODERATION_MODULE_TOOLS.has(entry.name))
       .filter((entry) => a.exa || !EXA_TOOLS.has(entry.name))
-      .filter((entry) => opsOwnerAllowed || !(GRAFANA_TOOLS.has(entry.name) || LINEAR_TOOLS.has(entry.name)))
+      .filter((entry) => opsOwnerAllowed || !GRAFANA_TOOLS.has(entry.name))
       .filter((entry) => a.grafanaBaseUrl || !GRAFANA_TOOLS.has(entry.name))
-      .filter((entry) => a.linear || !LINEAR_TOOLS.has(entry.name))
       .filter((entry) => entry.name !== "team_config" || (!autoMod && space.authorized === true))
       // Auto-mod turns read attacker-controlled message text; config proposals must stay out of reach.
       .filter((entry) => !autoMod || !(entry.requiresHosts as readonly string[]).includes("serverActions"))

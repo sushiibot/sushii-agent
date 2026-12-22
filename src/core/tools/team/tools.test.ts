@@ -54,7 +54,6 @@ const TEAMS: Record<string, TeamConfig> = {
       },
     ],
     wiki: { wikiId: "G1" },
-    linear: { apiKeyEnv: "DREAM_LINEAR_API_KEY", teamId: "DREAM" },
     members: { drk: { trusted: true }, alice: { trusted: true }, bob: {} },
     trustSpaceMembers: true,
   },
@@ -137,8 +136,6 @@ describe("team_config", () => {
     expect(r.content).toContain("- owner: drk");
     expect(r.content).toContain("trusted members (besides owner): alice");
     expect(r.content).toContain("slack T1 (this space)");
-    expect(r.content).toContain("team DREAM");
-    expect(r.content).not.toContain("lin_secret_key");
     expect(r.content).not.toContain("MODROLE1");
     expect(r.content).not.toContain("999");
     expect(r.content).toContain("details only in a DM");
@@ -188,7 +185,6 @@ describe("team_config", () => {
     const r = await teamConfigEntry.execute({ team: "dreamcatcher" }, ctx("discord", "dm", "100", true));
     expect(r.content).toContain("Team: dreamcatcher");
     expect(r.content).toContain("MODROLE1");
-    expect(r.content).not.toContain("lin_secret_key");
     expect((await teamConfigEntry.execute({ team: "nope" }, ctx("discord", "dm", "100", true))).content).toBe('No team "nope".');
   });
 
@@ -276,11 +272,10 @@ describe("parseTeams", () => {
     expect(out["a"]!.spaces[0]!.spaceId).toBe("buzz:https://relay.example");
   });
 
-  test("keeps linear and wiki through parsing", () => {
+  test("keeps wiki through parsing", () => {
     const out = parseTeams({
-      a: { spaces: [{ surface: "discord", spaceId: "G1" }], linear: { apiKeyEnv: "K", teamId: "T" }, wiki: { wikiId: "G1" } },
+      a: { spaces: [{ surface: "discord", spaceId: "G1" }], wiki: { wikiId: "G1" } },
     });
-    expect(out["a"]!.linear).toEqual({ apiKeyEnv: "K", teamId: "T" });
     expect(out["a"]!.wiki).toEqual({ wikiId: "G1" });
   });
 

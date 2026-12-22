@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Writable } from "node:stream";
 import pino from "pino";
 import { loggerOptions, scrubUrl } from "./logger.ts";
-import { readDynamicSecret } from "./secrets.ts";
+import { registerSecretValue } from "./secrets.ts";
 
 function capture(): { log: pino.Logger; output: () => string } {
   let out = "";
@@ -34,17 +34,12 @@ describe("logger redaction", () => {
     expect(output()).toContain("webhooks/123/REDACTED");
   });
 
-  test("a loaded secret value inside an error is replaced", () => {
-    process.env["SUSHII_TEST_LOGGER_SECRET"] = "loaded-secret-value-123";
-    try {
-      readDynamicSecret("SUSHII_TEST_LOGGER_SECRET");
-      const { log, output } = capture();
-      log.error({ err: new Error("upstream said: bad key loaded-secret-value-123") }, "call failed");
-      expect(output()).not.toContain("loaded-secret-value-123");
-      expect(output()).toContain("[REDACTED]");
-    } finally {
-      delete process.env["SUSHII_TEST_LOGGER_SECRET"];
-    }
+  test("a registered secret value inside an error is replaced", () => {
+    registerSecretValue("loaded-secret-value-123");
+    const { log, output } = capture();
+    log.error({ err: new Error("upstream said: bad key loaded-secret-value-123") }, "call failed");
+    expect(output()).not.toContain("loaded-secret-value-123");
+    expect(output()).toContain("[REDACTED]");
   });
 
   test("authorization headers are censored by path", () => {

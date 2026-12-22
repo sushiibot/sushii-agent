@@ -25,7 +25,7 @@ The personal agent lives in [sushiibot/omakase](https://github.com/sushiibot/oma
   - `moderation`: the auto-mod flow, triggered by pinging `modRoleId`, can time out members,
     delete messages and post an alert.
   - `screening`: checks new members.
-  - `ops-triage`: Grafana and Linear tools.
+  - `ops-triage`: Grafana log and trace tools.
   - `mcp`: sushii MCP tools.
   - `server-actions` (opt-in): the agent drafts channel, permission, role, AutoMod and server
     setting changes and posts them as one approval card. Nothing changes until someone with the
@@ -77,7 +77,7 @@ Optional integrations (see `src/config.ts`):
 - Wiki sync: `WIKI_SYNC_REPO_URL`, `WIKI_SYNC_HTTPS_TOKEN` (or `WIKI_SYNC_SSH_PRIVATE_KEY_B64`, read by
   the Docker entrypoint), other `WIKI_SYNC_*` tuning
 - sushii MCP tools: `SUSHII_MCP_URL`, `SUSHII_MCP_TOKEN`
-- Ops triage: `GRAFANA_BASE_URL`, `GRAFANA_API_TOKEN`, `LINEAR_API_KEY`, `LINEAR_TEAM_ID`
+- Ops triage: `GRAFANA_BASE_URL`, `GRAFANA_API_TOKEN`
 - MCP server (always listens on `MCP_BRIDGE_PORT`, default `8787`): OAuth needs `DISCORD_OAUTH_CLIENT_ID`,
   `DISCORD_OAUTH_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`
 - Local dispatch to the owner's T3 Code: `LOCAL_DISPATCH_TOKEN` (see [`local-dispatch/`](local-dispatch/README.md))
@@ -134,7 +134,7 @@ for context availability and `execute_tool` for tool names, durations and except
 ### teams.json
 
 Each entry groups a team's spaces (Discord guild, Slack workspace, buzz relay) with its wiki,
-Linear scoping, trusted members and per-space settings. See
+trusted members and per-space settings. See
 [`teams.example.json`](teams.example.json) for a full entry.
 
 - `wiki.wikiId` names the team's wiki. A space feeds it (`wiki: "source"`) or reads it
@@ -142,7 +142,6 @@ Linear scoping, trusted members and per-space settings. See
 - `discord` is allowed only on a `surface: "discord"` space and takes the `GuildConfig` shape
   (`allowedRoles` required). Set `statusChannelId` on the space itself, not inside `discord`.
 - `buzz.avatarUrl` is allowed only on a `surface: "buzz"` space and overrides `BUZZ_AVATAR_URL`.
-- `linear.apiKeyEnv` names the env var that holds the team's Linear API key.
 - `trustSpaceMembers`: see [Permissions](#permissions).
 
 ## Permissions

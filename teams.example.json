@@ -25,7 +25,6 @@
       }
     ],
     "wiki": { "wikiId": "123456789012345678" },
-    "linear": { "teamId": "DREAM", "apiKeyEnv": "DREAMCATCHER_LINEAR_API_KEY" },
     "members": { "some-principal-id": { "trusted": true } },
     "trustSpaceMembers": false
   }

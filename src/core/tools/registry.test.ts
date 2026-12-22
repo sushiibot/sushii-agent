@@ -7,7 +7,7 @@ import { isAuthorized, spaceKey } from "../../orchestration/authz.ts";
 import { ALL_TOOL_ENTRIES, createToolRegistry, type ToolAvailability } from "./registry.ts";
 import "./hosts.ts";
 
-const AVAILABLE: ToolAvailability = { exa: true, grafanaBaseUrl: true, linear: true, localDispatch: true };
+const AVAILABLE: ToolAvailability = { exa: true, grafanaBaseUrl: true, localDispatch: true };
 
 const ALL_CAPS: SurfaceCapabilities = {
   richComponents: true,
@@ -36,7 +36,7 @@ function fakeSession(hosts: ToolHosts, capabilities: SurfaceCapabilities = ALL_C
   };
 }
 
-// authorized: true so the exa/grafana/linear/host gates below can be tested independently of the
+// authorized: true so the exa/grafana/host gates below can be tested independently of the
 // ops-triage authorization gate, which has its own dedicated tests further down.
 const SPACE = { surface: "discord" as const, spaceId: "guild1", authorized: true, isOwner: true };
 
@@ -110,26 +110,18 @@ describe("CoreToolRegistry", () => {
     expect(names).not.toContain("fetch_url_content");
   });
 
-  test("ops-triage Grafana/Linear tools hidden from an unauthorized caller, even with credentials set", () => {
+  test("ops-triage Grafana tools hidden from an unauthorized caller, even with credentials set", () => {
     const names = registry().resolve(fakeSession({}), { ...SPACE, authorized: false, isOwner: false }).map((e) => e.name);
 
     expect(names).not.toContain("search_logs");
     expect(names).not.toContain("get_trace");
-    expect(names).not.toContain("file_linear_issue");
   });
 
-  test("Grafana tools hidden without a Grafana base URL, Linear tools unaffected", () => {
+  test("Grafana tools hidden without a Grafana base URL", () => {
     const names = registry({ ...AVAILABLE, grafanaBaseUrl: false }).resolve(fakeSession({}), SPACE).map((e) => e.name);
 
     expect(names).not.toContain("search_logs");
-    expect(names).toContain("file_linear_issue");
-  });
-
-  test("Linear tools hidden without both a Linear API key and team id", () => {
-    const names = registry({ ...AVAILABLE, linear: false }).resolve(fakeSession({}), SPACE).map((e) => e.name);
-
-    expect(names).not.toContain("file_linear_issue");
-    expect(names).toContain("search_logs");
+    expect(names).not.toContain("get_trace");
   });
 
   test("mcp host present -> mcp-gated tools included", () => {
@@ -239,7 +231,6 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
       .map((e) => e.name);
     expect(names).toContain("team_config");
     expect(names).not.toContain("search_logs");
-    expect(names).not.toContain("file_linear_issue");
     expect(names).not.toContain("update_profile");
   });
 
@@ -263,7 +254,6 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
       .resolve(fakeSession({}), { surface: "slack", spaceId: "C1", isOwner: true, isPrivate: false, authorized: true })
       .map((e) => e.name);
     expect(names).toContain("search_logs");
-    expect(names).toContain("file_linear_issue");
     expect(names).not.toContain("update_profile");
   });
 
@@ -272,7 +262,6 @@ describe("owner/ops gating (author-aware authorized; update_profile stays owner-
       .resolve(fakeSession({}), { surface: "slack", spaceId: "T1", isOwner: false, isPrivate: true, authorized: false })
       .map((e) => e.name);
     expect(names).not.toContain("search_logs");
-    expect(names).not.toContain("file_linear_issue");
   });
 
   describe("trustSpaceMembers end-to-end: an unlisted slack caller in a trusting team's space", () => {

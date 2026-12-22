@@ -33,8 +33,8 @@ describe("loadSecrets", () => {
   });
 
   test("an empty optional secret counts as unset, and the result is frozen", () => {
-    const loaded = loadSecrets({ OPENAI_API_KEY: "k", LINEAR_API_KEY: "" });
-    expect(loaded.LINEAR_API_KEY).toBeUndefined();
+    const loaded = loadSecrets({ OPENAI_API_KEY: "k", EXA_API_KEY: "" });
+    expect(loaded.EXA_API_KEY).toBeUndefined();
     expect(Object.isFrozen(loaded)).toBe(true);
   });
 });

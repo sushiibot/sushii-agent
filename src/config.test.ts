@@ -68,14 +68,14 @@ describe("resolveTeamsConfig", () => {
   test("loads teams.json from the default path when TEAMS_PATH is unset", () => {
     const readFile = fakeReadFile({ "./teams.json": JSON.stringify({ a: { spaces: [] } }) });
     expect(resolveTeamsConfig(undefined, readFile)).toEqual({
-      a: { spaces: [], wiki: undefined, linear: undefined, members: undefined, trustSpaceMembers: undefined },
+      a: { spaces: [], wiki: undefined, members: undefined, trustSpaceMembers: undefined },
     });
   });
 
   test("loads teams.json from an explicit TEAMS_PATH", () => {
     const readFile = fakeReadFile({ "/custom/teams.json": JSON.stringify({ a: { spaces: [] } }) });
     expect(resolveTeamsConfig("/custom/teams.json", readFile)).toEqual({
-      a: { spaces: [], wiki: undefined, linear: undefined, members: undefined, trustSpaceMembers: undefined },
+      a: { spaces: [], wiki: undefined, members: undefined, trustSpaceMembers: undefined },
     });
   });
 
