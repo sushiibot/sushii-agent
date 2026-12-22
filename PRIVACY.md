@@ -1,6 +1,6 @@
 # Privacy Policy — sushii-agent
 
-Last updated: December 18, 2026
+Last updated: December 22, 2026
 
 This policy covers the sushii-agent Discord application ("the bot", "we", "us"). It is
 separate from, and does not apply to, other sushii bots or services.
@@ -79,10 +79,7 @@ rely on that admin's authority to configure the bot for their server, consistent
 | Raw wiki-sync inbox files and legacy session transcripts | Up to 30 days; new wiki sessions run in memory and inbox files are removed when the sweep finishes |
 | Curated wiki knowledge and persistent memory | Kept while needed for the enabled feature, until removed; not subject to the message/transcript expiry |
 
-Scheduled cleanup starts at 29 days and runs at startup and hourly, leaving headroom
-before the 30-day limit. Cache and conversation reads also enforce expiry.
-If the service is stopped, cleanup runs before it resumes serving requests. A conversation
-that expires starts with fresh stored context on the next interaction.
+Expired data is deleted automatically.
 
 Server notebooks use Markdown files and allow up to 100 named notes per server. Search
 indexes are temporary. Removing a source message or expiring a transcript does not
@@ -100,9 +97,9 @@ the server(s) you'd like data removed from. We'll confirm once it's done.
 
 ## Security
 
-The production bot database, Markdown notebooks and inactive memory archive are on
-encrypted storage. We restrict access to the server. This protection covers files at
-rest on our server. It does not extend to copies held by external providers.
+We keep the bot's database and files on encrypted storage and restrict access to our
+servers. This doesn't cover copies held by the third-party providers described above. No
+system is completely secure, but we take reasonable steps to protect your data.
 
 ## Children's privacy
 
