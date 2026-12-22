@@ -61,7 +61,6 @@ import {
   markInterruptedAtStartup,
   sweepExpiredApprovals,
 } from "./serverActionsButtons.ts";
-import { SCREENING_IGNORE_PREFIX, handleScreeningAuditEntry, handleScreeningAutomod, handleScreeningDeletes, handleScreeningIgnore, screenDiscordMessage } from "./screening.ts";
 
 function behaviorFor(guildId: string): string {
   return guildBehavior(config.guildConfig[guildId] ?? {});
@@ -293,7 +292,7 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps) {
   client.on(Events.Error, (err) => logger.error({ err }, "discord client error"));
   if (!config.discordMessageContent) {
     logger.info(
-      { disabled: ["message cache (non-mention)", "message edits", "wiki-sync discord sources", "server auto-scan", "screening", "auto-mod trigger"] },
+      { disabled: ["message cache (non-mention)", "message edits", "wiki-sync discord sources", "server auto-scan", "auto-mod trigger"] },
       "DISCORD_MESSAGE_CONTENT is off: running without the MessageContent intent",
     );
   }
@@ -368,8 +367,6 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps) {
     // Cache every message from configured guilds, including bots.
     insertMessage(message);
     if (message.author.bot) return;
-    // Before the auto-mod branch, which returns early.
-    screenDiscordMessage(client, message as Message<true>);
 
     // Auto-mod trigger: mod role pinged by an authorized role (no bot mention required).
     if (autoModGateOpen(guildConfig, isAutoModEligible(message, guildConfig), config.discordMessageContent)) {
@@ -686,10 +683,6 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps) {
       await handleStopButton(btn);
       return;
     }
-    if (btn.customId.startsWith(SCREENING_IGNORE_PREFIX)) {
-      await handleScreeningIgnore(client, btn);
-      return;
-    }
     if (btn.customId.startsWith(FEEDBACK_BTN_PREFIX)) {
       await handleFeedbackButton(btn);
       return;
@@ -804,25 +797,18 @@ export function startDiscordSurface(deps: DiscordSurfaceDeps) {
   }
 
   // ── Message cache lifecycle ─────────────────────────────────────────────────
-  client.on(Events.MessageUpdate, (oldMsg, newMsg) => {
+  client.on(Events.MessageUpdate, (_oldMsg, newMsg) => {
     if (!newMsg.guildId || newMsg.partial) return;
     // Without MessageContent the update is blank and would overwrite a good cached row.
     if (config.discordMessageContent) updateMessageContent(newMsg.id, buildMessageContent(newMsg as Message), newMsg.editedTimestamp ?? Date.now());
-    // Unfurled embeds arrive as an update with unchanged content: only the image checks need rerunning.
-    const contentChanged = oldMsg.partial || oldMsg.content !== newMsg.content;
-    if (!newMsg.author.bot) screenDiscordMessage(client, newMsg as Message<true>, { skipText: !contentChanged });
   });
   client.on(Events.MessageDelete, (message) => {
     if (!message.guildId) return;
     softDeleteMessage(message.id);
-    handleScreeningDeletes(client, message.guildId, [message.id]);
   });
-  client.on(Events.MessageBulkDelete, (messages, channel) => {
+  client.on(Events.MessageBulkDelete, (messages) => {
     for (const id of messages.keys()) softDeleteMessage(id);
-    handleScreeningDeletes(client, channel.guildId, [...messages.keys()]);
   });
-  client.on(Events.GuildAuditLogEntryCreate, (entry, guild) => handleScreeningAuditEntry(client, entry, guild));
-  client.on(Events.AutoModerationActionExecution, (execution) => handleScreeningAutomod(client, execution));
 
   async function recoverTurns() {
     await Promise.all(core.listResumableRuns(SURFACE).map(async run => {

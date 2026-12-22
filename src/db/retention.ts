@@ -28,7 +28,6 @@ export function purgeRetainedContent(db: Database, now = Date.now(), maxAgeMs = 
   db.transaction(() => {
     purgeMessageCache(db, now, maxAgeMs);
     purgeScreening(db, now, maxAgeMs);
-    db.run("UPDATE screening_verdicts SET judged = NULL WHERE flagged = 0 AND judged IS NOT NULL");
     purgeStaleActiveRuns(db, now);
     db.run("DELETE FROM conversations WHERE created_at <= ?", [now - maxAgeMs]);
     db.run("DELETE FROM local_tasks WHERE created_at <= ?", [now - maxAgeMs]);

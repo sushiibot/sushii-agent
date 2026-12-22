@@ -24,7 +24,6 @@ The personal agent lives in [sushiibot/omakase](https://github.com/sushiibot/oma
 - **Modules** per Discord guild (`enabledModules`):
   - `moderation`: the auto-mod flow, triggered by pinging `modRoleId`, can time out members,
     delete messages and post an alert.
-  - `screening`: checks new members.
   - `ops-triage`: Grafana log and trace tools.
   - `mcp`: sushii MCP tools.
   - `server-actions` (opt-in): the agent drafts channel, permission, role, AutoMod and server
@@ -65,7 +64,7 @@ channel and copy its ID.
 | `DREAM_MODEL` | no | `deepseek/deepseek-v4.1-flash-1214` | Background moderator workflow review |
 | `COMPACTION_MODEL` | no | Chat model | Summaries and Discord thread titles |
 | `DATABASE_PATH` | no | `./data/sushii-agent.db` | SQLite path |
-| `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, Discord can still supply mentions and permitted REST history. Message caching, Discord wiki sync, server auto-scan, screening and the auto-mod trigger are off |
+| `DISCORD_MESSAGE_CONTENT` | no | `false` | Set `true` once the Message Content intent is approved. When off, Discord can still supply mentions and permitted REST history. Message caching, Discord wiki sync, server auto-scan and the auto-mod trigger are off |
 | `TEAMS_PATH` | no | `./teams.json` | Team config, the only source of per-space configuration. A missing file means nothing is configured |
 | `PRINCIPALS_PATH` | no | `./principals.json` | Cross-platform identity registry. A missing file means none |
 | `OWNER_DISCORD_ID` | no | — | Creates a single owner principal when the registry is empty |
@@ -117,8 +116,8 @@ automatically when the parent turn ends or a session limit is reached.
 
 The chat client now honors `OPENAI_BASE_URL`. Check existing overrides before upgrading. The
 default uses OpenRouter and restricts routing to providers that deny data collection. A custom
-chat endpoint needs its own matching key, model ID and data policy. Screening and wiki sync
-also use this URL and rely on OpenRouter-specific features.
+chat endpoint needs its own matching key, model ID and data policy. Wiki sync
+also uses this URL and relies on OpenRouter-specific features.
 
 Run `bun scripts/eval-models.ts` to compare Luna with DeepSeek V4.1 Flash 1214. This sends
 five synthetic tasks per model to the configured endpoint and incurs token charges. It never
@@ -163,7 +162,7 @@ team's Slack or buzz spaces is trusted. It never applies to Discord spaces.
 src/index.ts
   ├─ src/surfaces/{discord,slack,buzz}   platform gateways: ingest, triggers, delivery
   ├─ src/core/agentCore.ts, loop.ts      agent loop (AI SDK) and tool registry (src/core/tools)
-  ├─ src/modules/                        moderation, screening, ops-triage, wiki-sync
+  ├─ src/modules/                        moderation, ops-triage, wiki-sync
   ├─ src/mcp/server/                     HTTP MCP server with Discord OAuth
   └─ src/db/                             SQLite (Drizzle, WAL mode); schema in src/db/schema.ts
 ```
@@ -172,14 +171,14 @@ Migrations live in `drizzle/`.
 
 ## Message and transcript retention
 
-Raw Discord messages, conversation transcripts, screening records, feedback and raw wiki-sync
+Raw Discord messages, conversation transcripts, legacy screening records, feedback and raw wiki-sync
 scratch files have a 30-day maximum. Startup and hourly cleanup delete at 29 days for scheduling
-headroom. Cache/conversation/screening reads enforce the 30-day boundary independently. Conversations
+headroom. Cache/conversation reads enforce the 30-day boundary independently. Conversations
 expire by creation time, even when active; an in-flight turn cannot resurrect an expired transcript.
 Curated wiki pages and persistent memory remain separate and do not expire on this schedule.
 
-Feedback no longer duplicates conversations, unflagged screening checks retain no message snapshot,
-and screening/wiki logs omit message bodies and model/tool payloads. New wiki sessions run in memory;
+Feedback no longer duplicates conversations,
+and wiki logs omit message bodies and model/tool payloads. New wiki sessions run in memory;
 raw inboxes are removed after a sweep, including failures. Existing raw scratch files are aged out.
 
 The retention migration enables FTS5 secure deletion (SQLite 3.42+), rebuilds the message index and

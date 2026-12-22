@@ -228,8 +228,7 @@ export const runnerRouting = sqliteTable(
   (table) => [primaryKey({ columns: [table.principal, table.projectKey] })],
 );
 
-/** New-member screening verdicts (one row per text/pfp/image check, plus AutoMod blocks). Also the PFP and image-link
- *  dedupe cache, and the outcome log (ignored/actioned) used to tune thresholds. */
+/** Legacy new-member screening records. Nothing writes here; rows age out through the retention sweep. */
 export const screeningVerdicts = sqliteTable(
   "screening_verdicts",
   {
@@ -251,7 +250,6 @@ export const screeningVerdicts = sqliteTable(
     ordinal: integer("ordinal"),
     model: text("model"),
     cost: real("cost"),
-    // snapshot of what was judged — the message cache drops content after 30 days
     judged: text("judged"),
     error: text("error"),
     postChannelId: text("post_channel_id"),

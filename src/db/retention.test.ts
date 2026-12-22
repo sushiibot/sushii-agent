@@ -5,7 +5,6 @@ import { CONTENT_RETENTION_MS, CLEANUP_RETENTION_MS, DAY_MS, purgeRetainedConten
 import { SqliteConversationStore } from "../core/stores/conversationStore.ts";
 import { DiscordMessageCacheHost } from "../surfaces/discord/hosts/messageCacheHost.ts";
 import { getUnprocessedMessages } from "./wikiSync.ts";
-import { getVerdict } from "../modules/screening/store.ts";
 
 const NOW = 1_800_000_000_000;
 let db: Database;
@@ -58,7 +57,7 @@ describe("content retention", () => {
     expect(store.load(ref).messages).toEqual([{ role: "user", content: "fresh" }]);
   });
 
-  test("startup/hourly cleanup deletes early and removes screening snapshots and pending questions", () => {
+  test("startup/hourly cleanup deletes early and removes screening records and pending questions", () => {
     message("early", NOW - CLEANUP_RETENTION_MS);
     message("fresh", NOW - DAY_MS);
     db.run(`INSERT INTO screening_verdicts (guild_id, channel_id, user_id, message_id, kind, judged, created_at)
@@ -86,11 +85,5 @@ describe("content retention", () => {
     purgeRetainedContent(db);
     expect(db.query("SELECT id FROM pending_approvals ORDER BY id").all().map((r) => (r as { id: string }).id))
       .toEqual(["old-applying", "old-pending", "recent-applied", "recent-expired"]);
-  });
-
-  test("screening reads refuse expired evidence before the next sweep", () => {
-    db.run(`INSERT INTO screening_verdicts (guild_id, channel_id, user_id, message_id, kind, judged, created_at)
-      VALUES ('guild', 'channel', 'user', 'old', 'text', 'snapshot', ?)`, [NOW - CONTENT_RETENTION_MS]);
-    expect(getVerdict(db, 1)).toBeUndefined();
   });
 });

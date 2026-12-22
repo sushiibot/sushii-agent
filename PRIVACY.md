@@ -16,7 +16,7 @@ replying to it, or using it in a channel where it's been enabled), we may collec
 
 When Message Content is enabled, the bot can also cache ordinary messages it receives in
 configured servers, including messages that do not mention the bot. Enabled features can
-use these messages for context, search, screening, moderation or wiki updates.
+use these messages for context, search, moderation or wiki updates.
 
 ## How we use it
 
@@ -80,7 +80,7 @@ rely on that admin's authority to configure the bot for their server, consistent
 | Curated wiki knowledge and persistent memory | Kept while needed for the enabled feature, until removed; not subject to the message/transcript expiry |
 
 Scheduled cleanup starts at 29 days and runs at startup and hourly, leaving headroom
-before the 30-day limit. Cache, conversation, and screening reads also enforce expiry.
+before the 30-day limit. Cache and conversation reads also enforce expiry.
 If the service is stopped, cleanup runs before it resumes serving requests. A conversation
 that expires starts with fresh stored context on the next interaction.
 

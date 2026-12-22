@@ -7,8 +7,6 @@ export function discordIntents(messageContent: boolean): GatewayIntentBits[] {
     GatewayIntentBits.GuildMessages,
     // Privileged: requesting it before the app is approved fails login with "Used disallowed intents".
     ...(messageContent ? [GatewayIntentBits.MessageContent] : []),
-    GatewayIntentBits.GuildModeration, // audit-log entries: screening records bans/kicks/timeouts as outcomes
-    GatewayIntentBits.AutoModerationExecution, // AutoMod blocks, shown on screening posts
   ];
 }
 
